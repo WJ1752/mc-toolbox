@@ -14,6 +14,7 @@ import { openModRelations } from './mod-relations.js'
 import { openModDependencyMap } from './mod-dependency-map.js'
 import { showModUpdateBackup } from './mod-update-backup.js'
 import { openLaunchComparison } from './launch-comparison.js'
+import { openSupportReport } from './support-report.js'
 const ENV = { client: ['客户端', 'info'], server: ['服务端', 'accent'], both: ['通用', ''], '*': ['通用', ''] }
 const MOD_LOADER_LABELS = { fabric: 'Fabric', forge: 'Forge', neoforge: 'NeoForge', quilt: 'Quilt', 'legacy-forge': '旧版 Forge', cleanroom: 'Cleanroom' }
 const MODES = ['生存模式', '创造模式', '冒险模式', '旁观模式']
@@ -1543,6 +1544,7 @@ async function mountWorlds(container, t) {
           h('span', { class: 'lp-hint', title: fmtDateTime(world.lastPlayed) }, `上次游玩 ${fmtAgo(world.lastPlayed)}`),
           h('span', { class: 'lp-hint mono' }, `${fmtBytes(world.size)} · ${world.files || 0} 个文件`)),
       h('div', { class: 'lp-world-actions' },
+        btn('进入世界', { size: 'sm', iconName: 'play', onClick: () => t.ctx.launchWorld(t.inst, world.name) }),
         world.seed !== undefined && world.seed !== '' && !world.error ? btn('种子地图', {
           size: 'sm', onClick: async () => {
             try {
@@ -1784,7 +1786,7 @@ async function mountLogs(container, t) {
   let follow = true
   let polling = false
   let seq = 0
-  let liveStatus = null
+  let displayedRevision = ''
   const statusDot = h('span', { class: 'dot' })
   const statusText = tip('正在检查运行状态…')
   const fileSelect = h('select', { class: 'input lp-log-select', 'aria-label': '选择日志文件' })
@@ -1818,6 +1820,8 @@ async function mountLogs(container, t) {
       btn('刷新', { size: 'sm', iconName: 'refresh', onClick: () => load(true) }),
       btn('复制', { size: 'sm', iconName: 'copy', onClick: copyLog }),
       btn('下载', { size: 'sm', iconName: 'download', onClick: downloadLog }),
+      btn('导出求助报告', { size: 'sm', onClick: () => openSupportReport(t.id,
+        mode === 'crash' ? { source: 'crash', file: crashName } : { source: current?.source, file: current?.name }) }),
       btn('对比上次成功启动', { size: 'sm', onClick: () => openLaunchComparison(t.inst) }),
       liveBtn,
       spacer(), statusDot, statusText, autoSwitch.el,
@@ -1828,7 +1832,6 @@ async function mountLogs(container, t) {
     crashCard
   ))
   function paintStatus(status) {
-    liveStatus = status
     const running = !!status?.running
     const session = status?.session
     statusDot.className = 'dot' + (running ? ' ok' : '')
@@ -1839,11 +1842,14 @@ async function mountLogs(container, t) {
       : '游戏未运行'
     statusText.title = running ? (session?.logFile || '') : ''
   }
+  function sessionStatus() {
+    return t.ctx.sessionStatus?.(t.id) || t.api.instanceStatus(t.id).catch(() => null)
+  }
   async function load(initial = false) {
     try {
       const [result, status] = await Promise.all([
         t.api.content(t.id, 'logs'),
-        t.api.instanceStatus(t.id).catch(() => null)
+        sessionStatus()
       ])
       if (t.life.dead) return
       paintStatus(status)
@@ -1889,6 +1895,8 @@ async function mountLogs(container, t) {
   }
   async function loadLog(item, { silent = false } = {}) {
     if (!item) return
+    const revision = silent && mode === 'log' && current?.name === item.name && current?.source === item.source ? displayedRevision : ''
+    if (!revision) displayedRevision = ''
     const token = ++seq
     mode = 'log'
     crashName = ''
@@ -1897,16 +1905,19 @@ async function mountLogs(container, t) {
     current = item
     if (!silent) pane.textContent = '正在读取…'
     try {
-      const result = await t.api.content(t.id, 'log', { source: item.source || 'launcher', file: item.name })
+      const result = await t.api.content(t.id, 'log', { source: item.source || 'launcher', file: item.name, revision })
       if (t.life.dead || token !== seq) return
+      if (result?.unchanged) return
+      displayedRevision = result?.revision || ''
       pane.textContent = result?.text || '（日志为空）'
       title.textContent = `${item.source === 'game' ? '游戏日志' : '启动器日志'} · ${item.name} · ${fmtBytes(result?.size || item.size || 0)}`
       if (!silent || follow) pane.scrollTop = pane.scrollHeight
-      follow = true
+      if (!silent) follow = true
       const index = data.items.indexOf(item)
       if (index >= 0) fileSelect.value = String(index)
     } catch (error) {
       if (t.life.dead || token !== seq) return
+      displayedRevision = ''
       pane.textContent = '读取日志失败：' + error.message
       t.toast('读取日志失败：' + error.message, 'err')
     }
@@ -1952,7 +1963,7 @@ async function mountLogs(container, t) {
     if (polling || t.life.dead) return
     polling = true
     try {
-      const status = await t.api.instanceStatus(t.id)
+      const status = await sessionStatus()
       if (t.life.dead) return
       paintStatus(status)
       const running = !!status?.running
@@ -1986,7 +1997,6 @@ async function mountLogs(container, t) {
   }
   t.life.every(() => { void tick() }, 3000)
   await load(true)
-  await tick()
 }
 
 /* --- 崩溃诊断 --- */

@@ -6,6 +6,7 @@
 import crypto from 'node:crypto'
 import path from 'node:path'
 import { PRODUCT_VERSION } from '../build-meta.js'
+import { validateWorldFolderName, worldQuickPlayError } from './world-quick-play.js'
 
 const DEFAULT_LIBRARY_BASE = 'https://libraries.minecraft.net/'
 
@@ -392,6 +393,66 @@ function normalizeAccount(account = {}) {
   }
 }
 
+const WORLD_OPTION = 'quickPlaySingleplayer'
+const WORLD_VALUE = '${quickPlaySingleplayer}'
+const PROTECTED_WORLD_OPTIONS = [WORLD_OPTION, 'quickPlayMultiplayer', 'quickPlayRealms', 'quickPlayPath', 'server', 'port', 'gameDir']
+
+function launchFeatures(options, features) {
+  const effective = {
+    has_custom_resolution: Number(options.width) > 0 && Number(options.height) > 0,
+    is_quick_play_multiplayer: !!options.server,
+    ...(options.features || {}),
+    ...features
+  }
+  if (options.world !== undefined) {
+    effective.has_quick_plays_support = !!options.quickPlayPath
+    effective.is_quick_play_singleplayer = true
+    effective.is_quick_play_multiplayer = false
+    effective.is_quick_play_realms = false
+  }
+  return effective
+}
+
+function customGameArgs(options) {
+  return Array.isArray(options.gameArgs) ? options.gameArgs : splitArgs(options.gameArgs || '')
+}
+
+function protectedWorldOption(arg) {
+  if (arg === '--') return true
+  // 游戏参数解析器也可能识别短前缀及 --option=value。
+  const name = /^--?([^-=][^=]*)/.exec(arg)?.[1]
+  return !!name && PROTECTED_WORLD_OPTIONS.some((option) => option.startsWith(name))
+}
+
+function manifestOptionIndex(args, name, value) {
+  const option = `--${name}`
+  return args.findIndex((arg, index) => arg === `${option}=${value}` || (arg === option && args[index + 1] === value))
+}
+
+export function resolveWorldQuickPlayArguments(version, { options, paths, os = normalizeOs(), features = {} }) {
+  validateWorldFolderName(options.world, paths)
+  const userGame = customGameArgs(options)
+  if (options.server || userGame.some(protectedWorldOption)) {
+    throw worldQuickPlayError('CONFLICT', '启动参数与单人世界 Quick Play 冲突。', '请移除自定义游戏参数中的直连、Quick Play 或游戏目录选项，或使用普通启动。', paths)
+  }
+  const enabled = launchFeatures(options, features)
+  const manifestGame = flattenArguments(version.arguments?.game, { os, features: enabled })
+  const ordinaryGame = flattenArguments(version.arguments?.game, {
+    os, features: { ...enabled, is_quick_play_singleplayer: false }
+  })
+  const targetIndex = manifestOptionIndex(manifestGame, WORLD_OPTION, WORLD_VALUE)
+  if (targetIndex < 0 || manifestOptionIndex(ordinaryGame, WORLD_OPTION, WORLD_VALUE) >= 0) {
+    throw worldQuickPlayError('UNSUPPORTED', '此版本不支持单人世界 Quick Play。', '当前版本的继承清单没有为此环境声明单人世界参数，可以普通启动后从游戏菜单进入世界。', paths)
+  }
+  const gameDirIndex = manifestOptionIndex(manifestGame, 'gameDir', '${game_directory}')
+  const reportIndex = options.quickPlayPath ? manifestOptionIndex(manifestGame, 'quickPlayPath', '${quickPlayPath}') : -1
+  if (manifestGame.some((arg, index) => index !== targetIndex && index !== gameDirIndex && index !== reportIndex && protectedWorldOption(arg))) {
+    throw worldQuickPlayError('CONFLICT', '版本清单中的启动参数与单人世界 Quick Play 冲突。', '请使用普通启动，或选择支持单人世界 Quick Play 的其他版本。', paths)
+  }
+  if (gameDirIndex < 0) manifestGame.push('--gameDir', '${game_directory}')
+  return { manifestGame, userGame, reportEnabled: reportIndex >= 0 }
+}
+
 /**
  * Pure launch-plan builder.
  *
@@ -416,12 +477,8 @@ export function buildLaunchPlan({
   const accountInfo = normalizeAccount(account)
   const width = Number(options.width) || 0
   const height = Number(options.height) || 0
-  const effectiveFeatures = {
-    has_custom_resolution: width > 0 && height > 0,
-    is_quick_play_multiplayer: !!options.server,
-    ...(options.features || {}),
-    ...features
-  }
+  const effectiveFeatures = launchFeatures(options, features)
+  const worldQuickPlay = options.world === undefined ? null : resolveWorldQuickPlayArguments(version, { options, paths, os, features })
 
   const libraries = collectLibraries(version, { os, features: effectiveFeatures })
   const classpath = [
@@ -443,6 +500,7 @@ export function buildLaunchPlan({
     version_type: version.type || options.versionType || 'release',
     game_directory: paths.gameDir,
     quickPlayMultiplayer: options.server || '',
+    ...(worldQuickPlay ? { quickPlaySingleplayer: options.world, quickPlayPath: options.quickPlayPath || '' } : {}),
     assets_root: paths.assets,
     assets_index_name: paths.assetIndexId || version.assetIndex?.id || version.assets || '',
     game_assets: paths.assets,
@@ -500,7 +558,9 @@ export function buildLaunchPlan({
 
   // --- Game args ---
   let game = []
-  if (Array.isArray(version.arguments?.game) && version.arguments.game.length) {
+  if (worldQuickPlay) {
+    game = worldQuickPlay.manifestGame.map((arg) => substitute(arg, vars))
+  } else if (Array.isArray(version.arguments?.game) && version.arguments.game.length) {
     game = flattenArguments(version.arguments.game, { os, features: effectiveFeatures }).map((arg) => substitute(arg, vars))
   } else if (version.minecraftArguments) {
     game = splitArgs(version.minecraftArguments).map((arg) => substitute(arg, vars))
@@ -529,7 +589,7 @@ export function buildLaunchPlan({
     if (!game.includes('--height')) game.push('--height', String(height))
   }
   if (options.fullscreen === true && !game.includes('--fullscreen')) game.push('--fullscreen')
-  const userGame = Array.isArray(options.gameArgs) ? options.gameArgs : splitArgs(options.gameArgs || '')
+  const userGame = worldQuickPlay?.userGame || customGameArgs(options)
   for (const arg of userGame) if (arg) game.push(arg)
 
   return {
@@ -538,6 +598,7 @@ export function buildLaunchPlan({
     nativeJars: libraries.natives,
     jvmArgs: jvm,
     gameArgs: game,
+    ...(worldQuickPlay?.reportEnabled ? { quickPlayPath: options.quickPlayPath } : {}),
     vars,
     javaMajor: requiredJavaMajor(version, options.mc || ''),
     features: effectiveFeatures

@@ -48,9 +48,11 @@ import {
 import { findModUpdates, resolveMissingDependencies } from './updates.js'
 import { getModUpdateBackup, undoModUpdate, withModUpdateLock } from './mod-update-transaction.js'
 import { backupWorld, listWorldBackups, restoreWorldBackup } from './world-backups.js'
-import { getLaunchComparison } from './launch-history.js'
+import { createSupportReport } from './support-report.js'
+import { getLaunchComparison, getRecentWorld } from './launch-history.js'
 import { gameDirKey } from './running-processes.js'
 import { store } from '../store.js'
+import { activeJobCount as communityJobCount } from '../community.js'
 import {
   prepareLaunch,
   startInstance,
@@ -160,23 +162,26 @@ function filterSettings(settings) {
   }
 }
 
-async function launcherStatusPayload() {
-  const instances = listInstances()
-  const accountsInfo = accounts.listAccounts()
+async function launcherStatusPayload({ compact = false, instanceId = '' } = {}) {
   // 进入启动器 / 每次轮询都检测系统进程，接管启动器重启前已经在运行的游戏。
   await refreshRunningGames()
-  const sessions = listSessions()
+  const runtime = {
+    sessions: listSessions(),
+    jobs: listJobs(),
+    detection: getRunningDetectionStatus(),
+    recentWorld: getRecentWorld()
+  }
+  if (compact) return { ...runtime, launch: getLaunchState(instanceId), activeCommunityJobs: communityJobCount() }
+  const instances = listInstances()
   // 存下来的选中项可能指向已被删除、或仍在安装中而不在列表里的实例。
   const stored = getSelectedInstanceId()
   const selectedInstance = instances.some((item) => item.id === stored) ? stored : (instances[0]?.id || '')
   return {
     instances,
-    accounts: accountsInfo,
+    accounts: accounts.listAccounts(),
     selectedInstance,
-    sessions,
-    jobs: listJobs(),
+    ...runtime,
     running: hasRunningGame(),
-    detection: getRunningDetectionStatus(),
     root: launcherRoot(),
     loaders: LOADERS
   }
@@ -272,7 +277,8 @@ export function registerLauncherApi(on, { readBody }) {
   }))
 
   /* ---------------- status / sessions ---------------- */
-  on('GET', '/api/launcher/status', async () => await launcherStatusPayload())
+  on('GET', '/api/launcher/status', async (_req, _params, query) =>
+    launcherStatusPayload({ compact: query.compact === '1', instanceId: query.instanceId }))
   on('GET', '/api/launcher/sessions', async () => {
     await refreshRunningGames()
     return { items: listSessions() }
@@ -328,7 +334,7 @@ export function registerLauncherApi(on, { readBody }) {
   /* ---------------- launch / stop / logs ---------------- */
   on('POST', '/api/launcher/instances/:id/launch', async (req, params) => {
     const body = await readBody(req)
-    const session = await startInstance(params.id, { accountId: body.accountId || '' })
+    const session = await startInstance(params.id, { accountId: body.accountId || '', world: body.world })
     return { ok: true, session, launch: getLaunchState(params.id) }
   })
   on('POST', '/api/launcher/instances/:id/launch/cancel', async (_req, params) => {
@@ -358,6 +364,8 @@ export function registerLauncherApi(on, { readBody }) {
   on('GET', '/api/launcher/instances/:id/status', async (_req, params) => await launchStatus(params.id))
   on('GET', '/api/launcher/instances/:id/launch-comparison', async (_req, params) =>
     getLaunchComparison(instanceOf(params.id)))
+  on('GET', '/api/launcher/instances/:id/support-report', async (_req, params, query) =>
+    createSupportReport(instanceOf(params.id), query))
   on('GET', '/api/launcher/instances/:id/log', async (_req, params, query) => {
     const inst = instanceOf(params.id)
     if (query.saved === '1' || query.source) {
@@ -399,7 +407,7 @@ export function registerLauncherApi(on, { readBody }) {
       case 'servers': return await content.readServers(inst)
       case 'logs': return await content.listLogs(inst)
       case 'summary': return await content.instanceContentSummary(inst)
-      case 'log': return await content.readLogFile(inst, query.source || 'launcher', query.file || '')
+      case 'log': return await content.readLogFile(inst, query.source || 'launcher', query.file || '', query.revision)
       case 'crash': return await content.readCrashReport(inst, query.file || '')
       default: throw new Error('未知的内容类型：' + (query.type || '空'))
     }

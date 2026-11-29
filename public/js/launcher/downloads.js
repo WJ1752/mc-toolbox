@@ -169,23 +169,31 @@ export function createDownloadsView(ctx) {
   let active = null
   return {
     render(container) {
-      if (!container) return
+      if (!container?.isConnected) return
       active?.dispose()
       active = buildView(ctx, container)
     },
     destroy() { active?.dispose(); active = null },
-    focus() { active?.refresh?.() }
+    focus() { active?.refresh() },
+    pause() { active?.pause() },
+    resume() { active?.resume() }
   }
 }
 
 function buildView(ctx, container) {
   let disposed = false
   let timer = null
-  let busy = false
+  let pollEpoch = 0
+  let paused = true
+  let pending = null
+  let afterMutation = null
   let launcherJobs = []
   let communityJobs = []
   let errorText = ''
   let showFinished = true
+  const logs = new Set()
+  const isMounted = () => !disposed && container.isConnected
+  const isVisible = () => isMounted() && !paused && !container.closest('[hidden]')
   // 导出任务可能由独立接口 /api/launcher/exports 提供；记录本地清理过的导出任务，
   // 避免「清理已完成」后它们又从独立接口回来。
   const clearedExports = new Set()
@@ -194,6 +202,10 @@ function buildView(ctx, container) {
 
   const launcherList = h('div', { class: 'lp-list lp-download-list' })
   const communityList = h('div', { class: 'lp-list lp-download-list' })
+  const launcherRows = new Map()
+  const communityRows = new Map()
+  const launcherEmpty = emptyBlock('没有启动器任务', '新建实例、安装整合包或修复文件后，任务会出现在这里。', null, 'download')
+  const communityEmpty = emptyBlock('没有资源下载', '在实例内容页或工作台下载模组、资源包、光影后，文件会出现在这里。', null, 'package-down')
   const launcherCount = h('span', { class: 'lp-hint' })
   const communityCount = h('span', { class: 'lp-hint' })
   const launcherSection = sectionCard({
@@ -229,14 +241,11 @@ function buildView(ctx, container) {
     )
   )
   const errorBox = h('div', { class: 'lp-main-error', style: { display: 'none' } })
-  const loading = h('div', { class: 'lp-main-loading' }, spinner(16), '正在读取下载任务…')
-  const root = h('div', { class: 'lp-downloads' }, header, errorBox, loading)
+  const root = h('div', { class: 'lp-downloads' }, header, errorBox, launcherSection, communitySection)
   container.appendChild(root)
-  root.append(launcherSection, communitySection)
-  clear(loading)
-  loading.remove()
 
   function setError(text = '') {
+    if (errorText === text) return
     errorText = text
     errorBox.style.display = text ? '' : 'none'
     clear(errorBox)
@@ -246,51 +255,53 @@ function buildView(ctx, container) {
     }
   }
 
-  function progressNode(job) {
-    const view = jobProgressView(job)
-    // jobProgress 已经处理了 done / installProgress / progress / received-total 的优先级；
-    // 只有它返回 null 时才用 indeterminate 动画条。
-    const bar = progress(view.value, { className: 'lp-job-bar' })
-    bar.state(view.state)
-    return bar
-  }
-
   async function openLauncherLog(job) {
     const pre = h('pre', { class: 'lp-job-log', role: 'log' }, '正在读取任务日志…')
     let after = 0
     let logTimer = null
+    let busy = false
     let closed = false
-    // 导出任务的日志走 /api/launcher/exports/:id，其余任务仍走 /api/launcher/jobs/:id。
+    let watching = true
     const fetchJob = job.type === 'export' && typeof ctx.api.exportJob === 'function'
-      ? (since) => ctx.api.exportJob(job.id, since)
-      : (since) => ctx.api.job(job.id, since)
-    const tick = async () => {
-      if (closed) return
-      try {
-        const data = await fetchJob(after)
-        if (!data || closed) return
-        const lines = (data.logs || []).map((line) => `[${line.t || ''}] ${line.text}`)
-        if (lines.length) {
-          after = Math.max(after, ...data.logs.map((line) => Number(line.seq) || 0))
-          pre.textContent = (pre.textContent === '正在读取任务日志…' ? '' : pre.textContent + '\n') + lines.join('\n')
-          pre.scrollTop = pre.scrollHeight
-        }
-        if (isFinishedJob(data) && logTimer) { clearInterval(logTimer); logTimer = null }
-      } catch (error) {
-        pre.textContent = '读取日志失败：' + error.message
-        if (logTimer) { clearInterval(logTimer); logTimer = null }
-      }
+      ? () => ctx.api.exportJob(job.id, after)
+      : () => ctx.api.job(job.id, after)
+    const watch = {
+      close: () => modal?.close?.(),
+      pause() { clearTimeout(logTimer); logTimer = null },
+      resume: () => { if (watching) void tick() }
     }
     const modal = ctx.openModal({
       title: `任务日志 · ${job.name || job.id}`,
       size: 'xl',
       body: pre,
       buttons: [{ label: '关闭', class: 'btn-ghost' }],
-      onClose: () => { closed = true; if (logTimer) clearInterval(logTimer) }
+      onClose: () => { closed = true; watch.pause(); logs.delete(watch) }
     })
+    if (!closed) logs.add(watch)
+    async function tick() {
+      if (closed || busy || !isVisible()) return
+      busy = true
+      try {
+        const data = await fetchJob()
+        if (closed || !isVisible()) return
+        const lines = data?.logs || []
+        if (lines.length) {
+          after = Math.max(after, ...lines.map((line) => Number(line.seq) || 0))
+          const text = lines.map((line) => `[${line.t || ''}] ${line.text}`).join('\n')
+          pre.textContent = (pre.textContent === '正在读取任务日志…' ? '' : pre.textContent + '\n') + text
+          pre.scrollTop = pre.scrollHeight
+        }
+        watching = !isFinishedJob(data || job)
+      } catch (error) {
+        if (closed || !isVisible()) return
+        pre.textContent = '读取日志失败：' + error.message
+        watching = false
+      } finally {
+        busy = false
+        if (!closed && watching && isVisible()) logTimer = setTimeout(tick, 1000)
+      }
+    }
     await tick()
-    // 首次 tick 期间用户可能已经关闭弹窗；此时不能再创建 interval。
-    if (!closed && !isFinishedJob(job)) logTimer = setInterval(tick, 1000)
     return modal
   }
 
@@ -329,7 +340,7 @@ function buildView(ctx, container) {
     try {
       if (job.type === 'export' && typeof ctx.api.cancelExport === 'function') await ctx.api.cancelExport(job.id)
       else await ctx.api.cancelJob(job.id)
-      await refresh(true)
+      await refreshAfterMutation()
     } catch (e) { ctx.toast('取消失败：' + e.message, 'err') }
   }
 
@@ -337,13 +348,13 @@ function buildView(ctx, container) {
     if (!(await ctx.confirm(`取消下载「${job.title || job.filename || job.id}」？`, { title: '取消下载', danger: true, okText: '取消下载' }))) return
     try {
       await coreApi.post('/api/community/jobs/cancel', { id: job.id })
-      await refresh(true)
+      await refreshAfterMutation()
     } catch (e) { ctx.toast('取消失败：' + e.message, 'err') }
   }
 
-  function launcherRow(job) {
+  function launcherRow(job, instanceVisible) {
     const tone = toneOf(job)
-    const bar = progressNode(job)
+    const bar = progress(null, { className: 'lp-job-bar' })
     const actions = h('div', { class: 'lp-row-actions' })
     if (isActiveJob(job)) actions.appendChild(btn('取消', { size: 'xs', variant: 'danger', onClick: () => cancelLauncher(job) }))
     if (job.type === 'export' && job.status === 'done' && exportJobTarget(job)) {
@@ -353,31 +364,30 @@ function buildView(ctx, container) {
     }
     // 只有实例真的在列表里（安装完成 / 修复中的已有实例）才给入口：
     // 安装中的实例要等任务结束才进列表，失败实例会被服务端删掉。
-    const instanceVisible = !!job.instanceId && (ctx.getState?.().instances || []).some((item) => item.id === job.instanceId)
     if (instanceVisible) actions.appendChild(btn('打开实例', { size: 'xs', variant: job.status === 'done' ? 'primary' : 'ghost', iconName: 'arrow-right', onClick: () => ctx.showInstance?.(job.instanceId) }))
     actions.appendChild(iconBtn('terminal', { size: 13, label: '查看任务日志', onClick: () => openLauncherLog(job) }))
-    const sub = [job.phase, job.detail].filter(Boolean).join(' · ')
     const iconName = LAUNCHER_ICON[job.type] || 'download'
-    const summary = [jobRowSummary(job), exportJobSummary(job)].filter(Boolean).join(' · ')
-    const route = downloadRouteText(job.route)
-    return h('div', { class: 'lp-row lp-download-row' },
+    const detail = h('div', { class: 'lp-hint' })
+    const summary = h('div', { class: 'lp-hint mono' })
+    const route = h('div', { class: 'lp-hint', hidden: true })
+    const el = h('div', { class: 'lp-row lp-download-row' },
       jobIcon(job.icon, iconName),
       h('div', { class: 'lp-mod-main' },
         h('div', { class: 'lp-mod-title' },
           h('b', { title: job.file || job.name || job.id }, job.name || job.id),
           badge(launcherTypeLabel(job.type), job.type === 'export' ? 'accent' : 'info'),
           badge(jobStatusLabel(job), tone.tone)),
-        h('div', { class: 'lp-hint' }, sub || '准备中…'),
+        detail,
         job.status === 'failed' && job.error ? h('div', { class: 'lp-hint bad', title: job.error }, job.error) : null,
         bar.el,
-        h('div', { class: 'lp-hint mono' }, summary || jobStatusLabel(job)),
-        route ? h('div', { class: 'lp-hint' }, route) : null),
+        summary, route),
       actions)
+    return { el, bar, summary, detail, route }
   }
 
   function communityRow(job) {
     const tone = toneOf(job)
-    const bar = progressNode(job)
+    const bar = progress(null, { className: 'lp-job-bar' })
     const installPath = packDownloadPath(job)
     const actions = h('div', { class: 'lp-row-actions' })
     if (isActiveJob(job)) actions.appendChild(btn('取消', { size: 'xs', variant: 'danger', onClick: () => cancelCommunity(job) }))
@@ -391,7 +401,8 @@ function buildView(ctx, container) {
     }
     if (job.status === 'done') actions.appendChild(btn('打开文件夹', { size: 'xs', variant: installPath ? 'ghost' : 'primary', iconName: 'folder-open', onClick: () => openFolder(job) }))
     actions.appendChild(iconBtn('info', { size: 13, label: '下载详情', onClick: () => openCommunityLog(job) }))
-    return h('div', { class: 'lp-row lp-download-row' },
+    const summary = h('div', { class: 'lp-hint mono' })
+    const el = h('div', { class: 'lp-row lp-download-row' },
       jobIcon(job.meta?.icon, COMMUNITY_ICON[job.meta?.type] || 'download'),
       h('div', { class: 'lp-mod-main' },
         h('div', { class: 'lp-mod-title' },
@@ -401,60 +412,122 @@ function buildView(ctx, container) {
         h('div', { class: 'lp-hint mono', title: job.dir || '' }, job.filename || job.path || '—'),
         job.status === 'failed' && job.error ? h('div', { class: 'lp-hint bad', title: job.error }, job.error) : null,
         bar.el,
-        h('div', { class: 'lp-hint mono' }, jobRowSummary(job))),
+        summary),
       actions)
+    return { el, bar, summary }
+  }
+
+  function setText(node, text) {
+    if (node.textContent !== text) node.textContent = text
+  }
+
+  function paintRows(list, rows, jobs, empty, instanceIds, now) {
+    const ids = new Set(jobs.map((job) => job.id))
+    for (const [id, row] of rows) {
+      if (ids.has(id)) continue
+      row.el.remove()
+      rows.delete(id)
+    }
+    if (!jobs.length) {
+      if (list.firstElementChild !== empty) list.replaceChildren(empty)
+      return
+    }
+    if (!rows.size) list.replaceChildren()
+    let before = list.firstElementChild
+    for (const job of jobs) {
+      const instanceVisible = instanceIds?.has(job.instanceId) === true
+      // 进度、线路和耗时单独更新，保留行上的按钮焦点与封面。
+      const fields = instanceIds
+        ? [job.status, job.type, job.name, job.icon, job.file, job.output, job.error, job.instanceId, instanceVisible]
+        : [job.status, job.title, job.filename, job.path, job.dir, job.error, job.installLog, job.meta?.type, job.meta?.icon, job.meta?.source]
+      const previous = rows.get(job.id)
+      let row = previous
+      if (!row || fields.some((value, index) => value !== row.fields[index])) {
+        row = instanceIds ? launcherRow(job, instanceVisible) : communityRow(job)
+        row.fields = fields
+        rows.set(job.id, row)
+      }
+      if (row.el !== before) list.insertBefore(row.el, before)
+      if (previous && previous !== row) previous.el.remove()
+      before = row.el.nextElementSibling
+
+      const { value, state } = jobProgressView(job)
+      if (row.value !== value) { row.bar.set(value); row.value = value }
+      if (row.state !== state) { row.bar.state(state); row.state = state }
+      const summary = jobRowSummary(job, now)
+      setText(row.summary, instanceIds ? [summary, exportJobSummary(job)].filter(Boolean).join(' · ') : summary)
+      if (row.detail) {
+        setText(row.detail, [job.phase, job.detail].filter(Boolean).join(' · ') || '准备中…')
+        const text = downloadRouteText(job.route, now)
+        setText(row.route, text)
+        if (row.route.hidden === !!text) row.route.hidden = !text
+      }
+    }
   }
 
   function paint() {
-    const activeFilter = (job) => isActiveJob(job)
-    const launcher = showFinished ? launcherJobs : launcherJobs.filter(activeFilter)
-    const community = showFinished ? communityJobs : communityJobs.filter(activeFilter)
-    clear(launcherList)
-    clear(communityList)
-    launcherCount.textContent = `${launcher.filter(activeFilter).length} 进行中 · ${launcher.length} 个任务`
-    communityCount.textContent = `${community.filter(activeFilter).length} 进行中 · ${community.length} 个下载`
-    if (!launcher.length) launcherList.appendChild(emptyBlock('没有启动器任务', '新建实例、安装整合包或修复文件后，任务会出现在这里。', null, 'download'))
-    else for (const job of launcher) launcherList.appendChild(launcherRow(job))
-    if (!community.length) communityList.appendChild(emptyBlock('没有资源下载', '在实例内容页或工作台下载模组、资源包、光影后，文件会出现在这里。', null, 'package-down'))
-    else for (const job of community) communityList.appendChild(communityRow(job))
+    const launcher = showFinished ? launcherJobs : launcherJobs.filter(isActiveJob)
+    const community = showFinished ? communityJobs : communityJobs.filter(isActiveJob)
+    setText(launcherCount, `${launcher.filter(isActiveJob).length} 进行中 · ${launcher.length} 个任务`)
+    setText(communityCount, `${community.filter(isActiveJob).length} 进行中 · ${community.length} 个下载`)
+    const instanceIds = new Set((ctx.getState?.()?.instances || []).map((item) => item.id))
+    const now = Date.now()
+    paintRows(launcherList, launcherRows, launcher, launcherEmpty, instanceIds, now)
+    paintRows(communityList, communityRows, community, communityEmpty, null, now)
   }
 
-  async function refresh(showLoading = false) {
-    if (disposed || busy) return
-    busy = true
-    if (showLoading && !launcherJobs.length && !communityJobs.length) {
-      launcherList.replaceChildren(h('div', { class: 'lp-tab-loading' }, spinner(12), '正在读取…'))
-      communityList.replaceChildren(h('div', { class: 'lp-tab-loading' }, spinner(12), '正在读取…'))
+  function refresh(showLoading = false) {
+    if (!isVisible()) return
+    if (pending) return pending
+    if (showLoading && !launcherList.firstElementChild && !communityList.firstElementChild) {
+      launcherList.appendChild(h('div', { class: 'lp-tab-loading' }, spinner(12), '正在读取…'))
+      communityList.appendChild(h('div', { class: 'lp-tab-loading' }, spinner(12), '正在读取…'))
     }
-    try {
-      const exportRequest = exportsSupported
-        ? Promise.resolve().then(() => ctx.api.exports()).catch((error) => {
-          if (error?.status === 404 || /404/.test(error?.message || '')) exportsSupported = false
-          return null
-        })
-        : Promise.resolve(null)
-      const [launcherData, communityData, exportData] = await Promise.all([
-        ctx.api.jobs(),
-        coreApi.get('/api/community/jobs'),
-        exportRequest
-      ])
-      if (disposed) return
-      const launcherItems = Array.isArray(launcherData?.items) ? launcherData.items : []
-      const exportItems = Array.isArray(exportData?.items) ? exportData.items : []
-      // 若服务端已把导出任务合并进 jobs，这里按 id 去重；否则补上独立导出接口的结果。
-      // 排队任务可能只有 createdAt，没有 startedAt：排序时两者都接受。
-      const jobTime = (job) => Number(job?.startedAt) || Number(job?.createdAt) || 0
-      launcherJobs = mergeLauncherJobs(launcherItems, exportItems, { hiddenExports: clearedExports })
-        .slice().sort((a, b) => jobTime(b) - jobTime(a))
-      communityJobs = (Array.isArray(communityData?.items) ? communityData.items : [])
-        .slice().sort((a, b) => jobTime(b) - jobTime(a))
-      setError('')
-      paint()
-    } catch (error) {
-      if (!disposed) setError(error.message)
-    } finally {
-      busy = false
+    pending = loadJobs(pollEpoch).catch((error) => {
+      if (isVisible()) setError(error.message)
+    }).finally(() => { pending = null })
+    return pending
+  }
+
+  async function loadJobs(epoch) {
+    const results = await Promise.allSettled([
+      Promise.resolve().then(() => ctx.api.jobs()),
+      Promise.resolve().then(() => typeof ctx.api.communityJobs === 'function'
+        ? ctx.api.communityJobs() : coreApi.get('/api/community/jobs')),
+      exportsSupported ? Promise.resolve().then(() => ctx.api.exports()) : null
+    ])
+    if (!isVisible() || epoch !== pollEpoch) return
+    const [launcher, community, exports] = results
+    if (exports.status === 'rejected' && (exports.reason?.status === 404 || /404/.test(exports.reason?.message || ''))) {
+      exportsSupported = false
     }
+    const failure = results.slice(0, 2).find((result) => result.status === 'rejected')
+    if (failure) {
+      setError(failure.reason?.message || '读取任务列表失败')
+      for (const list of [launcherList, communityList]) {
+        if (list.firstElementChild?.classList.contains('lp-tab-loading')) list.replaceChildren()
+      }
+      return
+    }
+    const jobTime = (job) => Number(job?.startedAt) || Number(job?.createdAt) || 0
+    launcherJobs = mergeLauncherJobs(launcher.value?.items, exports.value?.items, { hiddenExports: clearedExports })
+      .sort((a, b) => jobTime(b) - jobTime(a))
+    communityJobs = (Array.isArray(community.value?.items) ? community.value.items : [])
+      .slice().sort((a, b) => jobTime(b) - jobTime(a))
+    setError('')
+    paint()
+  }
+
+  function refreshAfterMutation() {
+    if (!pending) return refresh(true)
+    // 正在读取的快照可能早于取消或清理完成，等待它结束后再读取一次。
+    if (!afterMutation) {
+      afterMutation = pending.then(() => {
+        afterMutation = null
+        return refresh(true)
+      })
+    }
+    return afterMutation
   }
 
   async function clearFinished() {
@@ -467,22 +540,40 @@ function buildView(ctx, container) {
       for (const job of finishedJobs) if (job.type === 'export') clearedExports.add(job.id)
       if (finishedLauncher) await ctx.api.clearJobs()
       if (finishedCommunity) await coreApi.post('/api/community/jobs/clear-finished', {})
-      await refresh(true)
+      await refreshAfterMutation()
       ctx.toast('已清理完成的任务', 'ok')
     } catch (e) { ctx.toast('清理失败：' + e.message, 'err') }
   }
 
-  void errorText
-  refresh(true)
-  timer = setInterval(() => { if (!disposed) refresh(false) }, 1500)
-  return {
-    refresh,
-    dispose() {
-      if (disposed) return
-      disposed = true
-      if (timer) clearInterval(timer)
-      timer = null
-      root.remove()
-    }
+  function pause() {
+    if (paused) return
+    paused = true
+    pollEpoch++
+    clearInterval(timer)
+    timer = null
+    for (const watch of logs) watch.pause()
   }
+
+  function resume() {
+    if (!paused || !isMounted() || container.closest('[hidden]')) return
+    paused = false
+    void refreshAfterMutation()
+    for (const watch of logs) watch.resume()
+    timer = setInterval(() => {
+      if (!isMounted()) dispose()
+      else void refresh()
+    }, 1500)
+  }
+
+  function dispose() {
+    if (disposed) return
+    pause()
+    disposed = true
+    for (const watch of logs) watch.close()
+    logs.clear()
+    root.remove()
+  }
+
+  resume()
+  return { refresh, pause, resume, dispose }
 }

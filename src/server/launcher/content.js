@@ -796,7 +796,7 @@ export async function listLogs(inst) {
   }
 }
 
-export async function readLogFile(inst, source, name) {
+export async function readLogFile(inst, source, name, revision = '') {
   const paths = instancePaths(inst)
   let file = ''
   if (source === 'game') {
@@ -805,14 +805,35 @@ export async function readLogFile(inst, source, name) {
   } else {
     file = pathIn(paths.logsDir, name)
   }
-  if (!fs.existsSync(file)) throw new Error('日志文件不存在')
-  const text = await fsp.readFile(file, 'utf8')
-  return {
-    file,
-    name: path.basename(file),
-    text: text.split(/\r?\n/).slice(-4000).join('\n'),
-    size: fs.statSync(file).size,
-    mtime: fs.statSync(file).mtimeMs
+  const handle = await fsp.open(file, 'r').catch(error => {
+    if (error.code === 'ENOENT') throw new Error('日志文件不存在')
+    throw error
+  })
+  try {
+    const { size, mtimeMs, ctimeMs, ino } = await handle.stat()
+    const meta = { file, name: path.basename(file), size, mtime: mtimeMs, revision: [ino, size, mtimeMs, ctimeMs].join(':') }
+    if (revision === meta.revision) return { ...meta, unchanged: true }
+    // 从末尾找齐最近 4000 行，再一次性解码，保留跨块的 UTF-8 字符。
+    const chunks = []
+    let end = size
+    let remaining = 4000
+    while (end > 0 && remaining > 0) {
+      const length = Math.min(end, 64 * 1024)
+      end -= length
+      const buffer = Buffer.alloc(length)
+      const { bytesRead } = await handle.read(buffer, 0, length, end)
+      const part = buffer.subarray(0, bytesRead)
+      let offset = part.length
+      while (remaining && offset > 0) {
+        offset = part.lastIndexOf(10, offset - 1)
+        if (offset < 0) break
+        remaining--
+      }
+      chunks.push(remaining ? part : part.subarray(offset + 1))
+    }
+    return { ...meta, text: Buffer.concat(chunks.reverse()).toString('utf8').replace(/\r\n/g, '\n') }
+  } finally {
+    await handle.close()
   }
 }
 

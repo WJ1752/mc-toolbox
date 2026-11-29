@@ -155,18 +155,25 @@ export function createInstallCenter(ctx) {
       return Promise.resolve()
     },
     isImporting() { return active?.isImporting?.() === true },
+    pause() { active?.pause() },
+    resume() { active?.resume() },
     destroy() { active?.dispose(); active = null }
   }
 }
 function buildView(ctx, container, initialTab) {
   let disposed = false
   let jobsTimer = null
-  let jobsBusy = false
+  let jobsEpoch = 0
+  let jobsPaused = true
+  let jobsPending = null
+  let jobsAfterMutation = null
   let reloadPending = null
   let jobsStarted = false
   let jobsErrorShown = false
   const notified = new Set()
   const inlineCards = []
+  const isMounted = () => !disposed && container.isConnected
+  const isVisible = () => isMounted() && !jobsPaused && !container.closest('[hidden]')
   const stateOf = () => { try { return ctx.getState?.() || {} } catch { return {} } }
   const notify = (message, type = 'info') => { try { ctx.toast?.(message, type) } catch {} }
   const setHint = (el, text, tone = '') => { el.textContent = text || ''; el.className = 'lp-hint' + (tone ? ' ' + tone : '') }
@@ -200,12 +207,12 @@ function buildView(ctx, container, initialTab) {
     return isMinecraftVersion(mc) ? mc : ''
   }
   async function openInstance(id) {
-    if (!id || typeof ctx.showInstance !== 'function') return
+    if (!isVisible() || !id || typeof ctx.showInstance !== 'function') return
     try { await ctx.showInstance(id) } catch (e) { notify('打开实例失败：' + e.message, 'err') }
   }
   function reloadState() {
-    if (disposed) return Promise.resolve()
-    if (!reloadPending) reloadPending = Promise.resolve().then(() => ctx.reload?.()).catch(() => {}).finally(() => { reloadPending = null })
+    if (!isMounted()) return Promise.resolve()
+    if (!reloadPending) reloadPending = Promise.resolve().then(() => { if (isMounted()) return ctx.reload?.() }).catch(() => {}).finally(() => { reloadPending = null })
     return reloadPending
   }
   async function cancelJob(job) {
@@ -219,7 +226,7 @@ function buildView(ctx, container, initialTab) {
     try {
       await ctx.api.cancelJob(job.id)
       notify('已请求取消任务', 'info')
-      await refreshJobs()
+      await refreshJobs(true)
     } catch (e) { notify('取消失败：' + e.message, 'err') }
   }
   // ---------------- 内联进度卡 ----------------
@@ -369,7 +376,7 @@ function buildView(ctx, container, initialTab) {
     setHint(rootNote, '正在读取版本清单、检查本地文件…')
     try {
       const info = await ctx.api.estimateInstall({ mc: form.mc, loader: form.loader })
-      if (disposed || epoch !== estimateEpoch) return
+      if (!isMounted() || epoch !== estimateEpoch) return
       const free = info.freeBytes === null ? '可用空间未知' : '可用 ' + fmtBytes(info.freeBytes)
       setHint(rootNote, [info.root, free, '预计下载 ' + fmtBytes(info.downloadBytes),
         '按大小可复用 ' + fmtBytes(info.cachedBytes), '预计净新增 ' + fmtBytes(info.growthBytes),
@@ -377,9 +384,9 @@ function buildView(ctx, container, initialTab) {
         info.insufficient ? '目标盘空间不足，请清理或更换游戏目录' : ''].filter(Boolean).join(' · '),
       info.insufficient ? 'bad' : '')
     } catch (e) {
-      if (!disposed && epoch === estimateEpoch) setHint(rootNote, '预估失败：' + e.message, 'bad')
+      if (isMounted() && epoch === estimateEpoch) setHint(rootNote, '预估失败：' + e.message, 'bad')
     } finally {
-      if (!disposed && epoch === estimateEpoch) estimateBtn.disabled = false
+      if (isMounted() && epoch === estimateEpoch) estimateBtn.disabled = false
     }
   } })
   function resetSpaceEstimate() {
@@ -406,14 +413,14 @@ function buildView(ctx, container, initialTab) {
     setHint(versionHint, '正在从 Mojang 获取版本列表…')
     try {
       const data = await ctx.api.versions({ type })
-      if (disposed || epoch !== versionEpoch) return
+      if (!isMounted() || epoch !== versionEpoch) return
       form.versions = Array.isArray(data?.items) ? data.items : []
       if (data?.latest) form.latest = data.latest
       updateLatest()
       syncPackInstance()
       applyVersionFilter(preferId)
     } catch (e) {
-      if (disposed || epoch !== versionEpoch) return
+      if (!isMounted() || epoch !== versionEpoch) return
       form.mc = ''
       resetSpaceEstimate()
       fill(versionSel, '（获取版本失败）')
@@ -473,7 +480,7 @@ function buildView(ctx, container, initialTab) {
     show(loaderBusyEl, true)
     try {
       const data = await ctx.api.loaderVersions(loader, mc)
-      if (disposed || epoch !== loaderEpoch) return
+      if (!isMounted() || epoch !== loaderEpoch) return
       const items = Array.isArray(data?.items) ? data.items : []
       if (!items.length) {
         fill(loaderVerSel, '（该版本没有可用加载器版本）')
@@ -487,12 +494,12 @@ function buildView(ctx, container, initialTab) {
       form.loaderVersion = preferred.version; loaderVerSel.value = preferred.version; loaderVerSel.disabled = false
       setHint(loaderVersionHint, `${items.length} 个版本 · 推荐 ${preferred.version}`)
     } catch (e) {
-      if (disposed || epoch !== loaderEpoch) return
+      if (!isMounted() || epoch !== loaderEpoch) return
       fill(loaderVerSel, '（获取加载器版本失败）')
       form.loaderVersion = ''
       setHint(loaderVersionHint, '获取加载器版本失败：' + e.message, 'bad')
     } finally {
-      if (!disposed && epoch === loaderEpoch) show(loaderBusyEl, false)
+      if (isMounted() && epoch === loaderEpoch) show(loaderBusyEl, false)
     }
   }
   async function loadJava() {
@@ -503,7 +510,7 @@ function buildView(ctx, container, initialTab) {
     setHint(javaHint, '正在检测本机 Java 运行时…')
     try {
       const data = await ctx.api.java(false, mc)
-      if (disposed || epoch !== javaEpoch) return
+      if (!isMounted() || epoch !== javaEpoch) return
       const required = Number(data?.required) || 0
       const compatible = (Array.isArray(data?.items) ? data.items : [])
         .filter((item) => !required || Number(item.major) >= required)
@@ -516,7 +523,7 @@ function buildView(ctx, container, initialTab) {
       const missing = required ? `未检测到 Java ${required}+；安装时仍会尝试自动选择，可在「Java 运行时」中下载。` : '未检测到 Java 运行时，安装时将自动选择。'
       setHint(javaHint, compatible.length ? `需要 Java ${required}+ · 检测到 ${compatible.length} 个兼容运行时` : missing, compatible.length ? '' : 'warnc')
     } catch (e) {
-      if (disposed || epoch !== javaEpoch) return
+      if (!isMounted() || epoch !== javaEpoch) return
       fill(javaSel, '自动选择（推荐）', false)
       form.javaPath = ''
       setHint(javaHint, 'Java 检测失败：' + e.message + '（将自动选择）', 'bad')
@@ -550,20 +557,22 @@ function buildView(ctx, container, initialTab) {
         javaPath: javaSel.value || '', group: groupInput.value.trim(),
         jvmArgs: optimizeJvm.querySelector('input')?.checked ? optimizedJvmArgs('') : ''
       })
-      if (disposed) return
+      if (!isMounted()) return
       const job = result?.job
       if (!job?.id) throw new Error('服务端没有返回安装任务')
       inlineInstall.show(job)
       inlineInstall.el.scrollIntoView?.({ block: 'nearest' })
       notify('已开始安装：' + (job.name || form.mc), 'ok')
       await reloadState()
-      refreshJobs()
+      void refreshJobs(true)
     } catch (e) {
-      if (!disposed) { formError.textContent = '安装失败：' + e.message; show(formError, true); notify('安装失败：' + e.message, 'err') }
+      if (isMounted()) { formError.textContent = '安装失败：' + e.message; show(formError, true); notify('安装失败：' + e.message, 'err') }
     } finally {
       form.busy = false
-      installBtn.disabled = false
-      installBtn.classList.remove('loading')
+      if (isMounted()) {
+        installBtn.disabled = false
+        installBtn.classList.remove('loading')
+      }
     }
   }
   // ---------------- B. 整合包（在线搜索 / 本地文件） ----------------
@@ -716,8 +725,8 @@ function buildView(ctx, container, initialTab) {
     if (pack.busy || typeof ctx.pickFile !== 'function') return
     let path = null
     try { path = await ctx.pickFile('', { title: '选择整合包', exts: ['.mrpack', '.zip'] }) }
-    catch (e) { setPackError('选择文件失败：' + e.message); return }
-    if (!path || disposed) return
+    catch (e) { if (isMounted()) setPackError('选择文件失败：' + e.message); return }
+    if (!path || !isMounted()) return
     packPathInput.value = path
     packPathInput.title = path
     inspectPack(path)
@@ -730,7 +739,7 @@ function buildView(ctx, container, initialTab) {
     updatePackBtn()
     try {
       const meta = await ctx.api.packInspect(path)
-      if (disposed || epoch !== packEpoch) return
+      if (!isMounted() || epoch !== packEpoch) return
       pack.meta = meta || {}
       pack.path = path
       const kind = meta?.kind === 'modrinth' ? 'Modrinth'
@@ -748,13 +757,14 @@ function buildView(ctx, container, initialTab) {
       if (!pack.nameDirty || !packNameInput.value.trim()) {
         packNameInput.value = meta?.name || basename(path).replace(/\.(mrpack|zip)$/i, '')
       }
+      return true
     } catch (e) {
-      if (disposed || epoch !== packEpoch) return
+      if (!isMounted() || epoch !== packEpoch) return
       setHint(packInspectHint, '解析失败：' + e.message, 'bad')
       setPackError('无法解析整合包：' + e.message)
       notify('解析整合包失败：' + e.message, 'err')
     } finally {
-      if (!disposed && epoch === packEpoch) updatePackBtn()
+      if (isMounted() && epoch === packEpoch) updatePackBtn()
     }
   }
   async function installPack() {
@@ -771,19 +781,19 @@ function buildView(ctx, container, initialTab) {
         memory: { min: memory.min, max: memory.max }, minMemory: memory.min,
         group: packGroupInput.value.trim()
       })
-      if (disposed) return
+      if (!isMounted()) return
       const job = result?.job
       if (!job?.id) throw new Error('服务端没有返回安装任务')
       inlinePack.show(job)
       inlinePack.el.scrollIntoView?.({ block: 'nearest' })
       notify('已开始安装整合包：' + (job.name || pack.meta.name || ''), 'ok')
       watchPackJob(job, { openWhenDone: packOpenChecked() })
-      refreshJobs()
+      void refreshJobs(true)
     } catch (e) {
-      if (!disposed) { setPackError('安装失败：' + e.message); notify('安装失败：' + e.message, 'err') }
+      if (isMounted()) { setPackError('安装失败：' + e.message); notify('安装失败：' + e.message, 'err') }
     } finally {
       pack.busy = false
-      updatePackBtn()
+      if (isMounted()) updatePackBtn()
     }
   }
   async function uploadPack(file) {
@@ -797,7 +807,7 @@ function buildView(ctx, container, initialTab) {
     try {
       // 同一个整合包已有任务在跑：先查一次任务列表，避免又上传整个文件才被服务端拒绝。
       const active = await findActivePackImport(packKey)
-      if (disposed) return
+      if (!isMounted()) return
       if (active) {
         setPackError(`该整合包正在安装中${active.name ? '：' + active.name : ''}，请等待完成后再试。`)
         notify(`该整合包正在安装中${active.name ? '：' + active.name : ''}，进度可在「下载中心」查看`, 'warn')
@@ -817,36 +827,36 @@ function buildView(ctx, container, initialTab) {
         // 同一个文件在上一次导入结束前再次拖入时，服务端据此拒绝重复任务。
         packKey,
         onProgress: ({ loaded, total, ratio }) => {
-          if (disposed) return
+          if (!isMounted()) return
           const pct = Number.isFinite(ratio) ? Math.max(0, Math.min(1, ratio)) * 100 : 0
           uploadBar.set(pct)
           uploadText.textContent = `上传 ${fmtBytes(loaded)} / ${total ? fmtBytes(total) : '?'} · ${Math.round(pct)}%`
         }
       })
-      if (disposed) return
+      if (!isMounted()) return
       const job = result?.job
       if (!job?.id) throw new Error('服务端没有返回安装任务')
       uploadBar.set(100); uploadText.textContent = '上传完成，已开始安装：' + file.name
       inlinePack.show(job); inlinePack.el.scrollIntoView?.({ block: 'nearest' })
       notify('整合包已上传，开始安装', 'ok')
       watchPackJob(job, { openWhenDone: packOpenChecked() })
-      refreshJobs()
+      void refreshJobs(true)
     } catch (e) {
-      if (disposed) return
+      if (!isMounted()) return
       setPackError('上传失败：' + e.message); notify('上传失败：' + e.message, 'err'); show(uploadWrap, false)
-    } finally { pack.busy = false; updatePackBtn() }
+    } finally {
+      pack.busy = false
+      if (isMounted()) updatePackBtn()
+    }
   }
   async function findActivePackImport(packKey) {
     if (!packKey) return null
-    try {
-      const data = await ctx.api.jobs()
-      const items = Array.isArray(data?.items) ? data.items : []
-      return items.find((job) => job?.type === 'pack' && job.packKey === packKey && !FINISHED.has(job.status)) || null
-    } catch { return null }
+    const items = await refreshJobs()
+    return items?.find((job) => job?.type === 'pack' && job.packKey === packKey && !FINISHED.has(job.status)) || null
   }
   /** 外部入口（整页拖入）：切到本地文件页并立即开始上传。 */
   function importFile(file) {
-    if (disposed || !file) return Promise.resolve()
+    if (!isMounted() || !file) return Promise.resolve()
     if (pack.busy) { notify('已有整合包正在上传，请等待当前任务完成', 'warn'); return Promise.resolve() }
     tabs.setValue?.('pack')
     switchPackMode('local')
@@ -887,10 +897,13 @@ function buildView(ctx, container, initialTab) {
       else if (search.loaded && !search.loading) void searchPacks()
     }
   }
+  let packVersionOptionsRequested = false
   async function loadPackVersionOptions() {
+    if (packVersionOptionsRequested) return
+    packVersionOptionsRequested = true
     try {
       const data = await ctx.api.versions({ type: 'all', limit: 400 })
-      if (disposed) return
+      if (!isMounted()) return
       const ids = (Array.isArray(data?.items) ? data.items : []).map((item) => String(item?.id || '')).filter(Boolean)
       if (ids.length) {
         packVersionOptions = ids
@@ -994,20 +1007,20 @@ function buildView(ctx, container, initialTab) {
         sort: search.sort
       })
       const data = await coreApi.get('/api/community/search?' + params)
-      if (disposed || token !== search.seq) return
+      if (!isMounted() || token !== search.seq) return
       search.results = Array.isArray(data?.items) ? data.items : []
       search.total = Number(data?.total) || search.results.length
       search.notice = String(data?.gameVersionNotice || '')
       search.loaded = true
       if (search.source === 'curseforge') { search.cfKey = false; search.cfOk = true; refreshCfGuide() }
     } catch (e) {
-      if (disposed || token !== search.seq) return
+      if (!isMounted() || token !== search.seq) return
       const info = communityErrorMessage(e)
       if (info.cfKey) { search.cfKey = true; search.cfOk = false; refreshCfGuide() }
       search.error = info.message
       search.loaded = true
     } finally {
-      if (!disposed && token === search.seq) {
+      if (isMounted() && token === search.seq) {
         search.loading = false
         paintPackResults()
       }
@@ -1114,7 +1127,7 @@ function buildView(ctx, container, initialTab) {
     try {
       const params = new URLSearchParams({ source: search.source, id: String(hit.id), withMeta: '1' })
       const data = await coreApi.get('/api/community/versions?' + params)
-      if (disposed || token !== search.seq) return
+      if (!isMounted() || token !== search.seq) return
       const items = Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : [])
       search.versions = items.filter((item) => item && item.id)
       search.versionNotice = Array.isArray(data)
@@ -1123,12 +1136,12 @@ function buildView(ctx, container, initialTab) {
       if (search.source === 'curseforge') { search.cfKey = false; search.cfOk = true; refreshCfGuide() }
       if (!search.versions.length && !search.versionNotice) search.versionError = '该项目没有返回可下载的整合包版本。'
     } catch (e) {
-      if (disposed || token !== search.seq) return
+      if (!isMounted() || token !== search.seq) return
       const info = communityErrorMessage(e)
       if (info.cfKey) { search.cfKey = true; search.cfOk = false; refreshCfGuide() }
       search.versionError = info.message
     } finally {
-      if (!disposed && token === search.seq && search.view === 'versions') {
+      if (isMounted() && token === search.seq && search.view === 'versions') {
         search.versionLoading = false
         paintPackVersions()
       }
@@ -1271,7 +1284,7 @@ function buildView(ctx, container, initialTab) {
         ? ctx.api.packOnlineInstall(payload)
         : coreApi.post('/api/launcher/packs/install-online', payload)
       const result = await request
-      if (disposed) return
+      if (!isMounted()) return
       const job = result?.job
       if (!job?.id) throw new Error('服务端没有返回在线安装任务')
       search.jobId = job.id
@@ -1279,9 +1292,9 @@ function buildView(ctx, container, initialTab) {
       inlinePack.el.scrollIntoView?.({ block: 'nearest' })
       notify('已开始下载并安装整合包：' + (job.name || payload.name || search.project.title || ''), 'ok')
       watchPackJob(job, { openWhenDone })
-      refreshJobs()
+      void refreshJobs(true)
     } catch (e) {
-      if (disposed) return
+      if (!isMounted()) return
       const info = onlinePackErrorMessage(e)
       if (info.cfKey) { search.cfKey = true; search.cfOk = false; refreshCfGuide() }
       setSearchError('在线安装失败：' + info.message)
@@ -1289,7 +1302,7 @@ function buildView(ctx, container, initialTab) {
       if (button) { button.disabled = false; button.classList.remove('loading') }
     } finally {
       search.busy = false
-      if (!disposed) {
+      if (isMounted()) {
         for (const node of packResults.querySelectorAll('.lp-mod-actions .btn')) {
           node.disabled = false
           node.classList.remove('loading')
@@ -1298,75 +1311,39 @@ function buildView(ctx, container, initialTab) {
       }
     }
   }
-  function stopPackJobWatch(id) {
-    const timer = packJobWatches.get(id)
-    if (timer) clearTimeout(timer)
-    packJobWatches.delete(id)
-  }
-  function stopPackWatches() {
-    for (const timer of packJobWatches.values()) clearTimeout(timer)
-    packJobWatches.clear()
-  }
   function watchPackJob(job, { openWhenDone = false } = {}) {
-    if (!job?.id) return
-    stopPackJobWatch(job.id)
-    // 完成提示由这里统一发送，避免与下载中心的全量任务轮询重复 toast。
-    notified.add(job.id + '|done')
-    notified.add(job.id + '|failed')
-    notified.add(job.id + '|cancelled')
-    let misses = 0
-    // 只取增量日志：这个轮询只用状态字段，不需要每 1.2 秒重传上千行安装器日志。
-    let logCursor = 0
-    const tick = async () => {
-      if (disposed) return
-      try {
-        const data = await ctx.api.job(job.id, logCursor)
-        if (disposed) return
-        if (!data) {
-          stopPackJobWatch(job.id)
-          notify('安装任务已结束，请到实例列表或下载中心查看结果', 'info')
-          void reloadState()
-          return
-        }
-        if (Array.isArray(data.logs) && data.logs.length) {
-          const lastSeq = Number(data.logs[data.logs.length - 1]?.seq) || 0
-          if (lastSeq > logCursor) logCursor = lastSeq
-        }
-        misses = 0
-        inlinePack.update(data)
-        if (data.status === 'done') {
-          stopPackJobWatch(job.id)
-          notify('整合包安装完成：' + (data.name || job.name || '新实例'), 'ok')
-          await reloadState()
-          if (disposed) return
-          void refreshJobs()
-          const id = data.instanceId || job.instanceId
-          if (openWhenDone) {
-            if (id) await openInstance(id)
-            else notify('安装完成，但服务端没有返回实例 ID，请到实例列表查看', 'warn')
-          }
-          return
-        }
-        if (data.status === 'failed' || data.status === 'cancelled') {
-          stopPackJobWatch(job.id)
-          if (data.status === 'failed') notify('整合包安装失败：' + (data.error || '未知原因'), 'err')
-          else notify('整合包安装已取消', 'info')
-          void reloadState()
-          return
-        }
-        packJobWatches.set(job.id, setTimeout(tick, 1200))
-      } catch (e) {
-        if (disposed) return
-        misses++
-        if (misses >= 4) {
-          stopPackJobWatch(job.id)
-          notify('无法获取安装任务状态：' + e.message, 'err')
-          return
-        }
-        packJobWatches.set(job.id, setTimeout(tick, 1600))
+    packJobWatches.set(job.id, { job, openWhenDone, misses: 0 })
+  }
+  function updatePackWatches(jobs, error) {
+    for (const [id, watch] of packJobWatches) {
+      const job = jobs?.get(id)
+      if (!job) {
+        if (++watch.misses < 4) continue
+        packJobWatches.delete(id)
+        if (error) notify('无法获取安装任务状态：' + error.message, 'err')
+        else notify('安装任务已结束，请到实例列表或下载中心查看结果', 'info')
+        continue
+      }
+      watch.misses = 0
+      if (!FINISHED.has(job.status)) continue
+      packJobWatches.delete(id)
+      notified.add(id + '|' + job.status)
+      if (job.status === 'done') void finishPackJob(job, watch)
+      else {
+        if (job.status === 'failed') notify('整合包安装失败：' + (job.error || '未知原因'), 'err')
+        else notify('整合包安装已取消', 'info')
+        void reloadState()
       }
     }
-    packJobWatches.set(job.id, setTimeout(tick, 700))
+  }
+  async function finishPackJob(job, { job: submittedJob, openWhenDone }) {
+    notify('整合包安装完成：' + (job.name || submittedJob.name || '新实例'), 'ok')
+    const epoch = jobsEpoch
+    await reloadState()
+    if (!isVisible() || epoch !== jobsEpoch || !openWhenDone) return
+    const id = job.instanceId || submittedJob.instanceId
+    if (id) await openInstance(id)
+    else notify('安装完成，但服务端没有返回实例 ID，请到实例列表查看', 'warn')
   }
   function switchPackMode(value) {
     pack.mode = value
@@ -1379,6 +1356,7 @@ function buildView(ctx, container, initialTab) {
       ? '从 Modrinth / CurseForge 在线搜索并安装整合包'
       : '从本机选择 .mrpack / .zip（含本工具导出的整合包）'
     if (value === 'search') {
+      void loadPackVersionOptions()
       syncPackInstance()
       refreshCfGuide()
       if (!search.loaded && !search.loading && !search.error) void searchPacks()
@@ -1394,7 +1372,7 @@ function buildView(ctx, container, initialTab) {
     title: '选择要导入的 .minecraft 目录',
     onClick: async () => {
       const dir = await ctx.pickDir(scanDirInput.value.trim(), { title: '选择 .minecraft 目录（含 versions 文件夹）' })
-      if (!dir) return
+      if (!dir || !isMounted()) return
       scanDirInput.value = dir
       await scanImport(dir)
     }
@@ -1410,7 +1388,7 @@ function buildView(ctx, container, initialTab) {
     prismResults.replaceChildren(hint('正在读取实例清单…'))
     try {
       const { items } = await ctx.api.scanPrism(prismPath.value.trim())
-      if (disposed || epoch !== prismEpoch) return
+      if (!isMounted() || epoch !== prismEpoch) return
       clear(prismResults)
       if (!items.length) prismResults.appendChild(hint('未在所选目录找到含 mmc-pack.json 的实例。'))
       for (const item of items) {
@@ -1424,6 +1402,7 @@ function buildView(ctx, container, initialTab) {
               if (!reviewed) {
                 sizeHint.textContent = '正在统计要复制的文件…'
                 const { bytes, files, freeBytes, root } = await ctx.api.previewPrism(item.dir)
+                if (!isMounted() || epoch !== prismEpoch) return
                 const enough = freeBytes === null || bytes <= freeBytes
                 setHint(sizeHint, [
                   files + ' 个文件，共 ' + fmtBytes(bytes), freeBytes === null ? '剩余空间未知' : '目标盘可用 ' + fmtBytes(freeBytes),
@@ -1436,12 +1415,16 @@ function buildView(ctx, container, initialTab) {
                 return
               }
               const { job } = await ctx.api.migratePrism(item.dir)
-              if (disposed) return
+              if (!isMounted()) return
               inlineInstall.show(job)
               inlineInstall.el.scrollIntoView?.({ block: 'nearest' })
-              migrate.textContent = '已加入任务'
-              void refreshJobs()
-            } catch (e) { migrate.disabled = false; setHint(sizeHint, e.message, 'bad') }
+              if (epoch === prismEpoch) migrate.textContent = '已加入任务'
+              void refreshJobs(true)
+            } catch (e) {
+              if (!isMounted() || epoch !== prismEpoch) return
+              migrate.disabled = false
+              setHint(sizeHint, e.message, 'bad')
+            }
           }
         })
         prismResults.appendChild(row('lp-import-row',
@@ -1452,7 +1435,7 @@ function buildView(ctx, container, initialTab) {
             ].join(' · ')), sizeHint), migrate))
       }
     } catch (e) {
-      if (!disposed && epoch === prismEpoch) prismResults.replaceChildren(hint('扫描失败：' + e.message, 'bad'))
+      if (isMounted() && epoch === prismEpoch) prismResults.replaceChildren(hint('扫描失败：' + e.message, 'bad'))
     }
   }
   const importPane = h('div', { style: { ...paneStyle, display: 'none' } },
@@ -1480,7 +1463,7 @@ function buildView(ctx, container, initialTab) {
     setHint(importHint, '正在扫描…')
     try {
       const data = await ctx.api.importScan(dir)
-      if (disposed || epoch !== importEpoch) return
+      if (!isMounted() || epoch !== importEpoch) return
       imp.roots = Array.isArray(data?.roots) ? data.roots : []
       imp.items = Array.isArray(data?.items) ? data.items : []
       imp.scanned = true
@@ -1489,12 +1472,12 @@ function buildView(ctx, container, initialTab) {
         : `启动器根目录：${data?.launcherRoot || '未知'}`, missing ? 'warnc' : '')
       renderImportResults()
     } catch (e) {
-      if (disposed || epoch !== importEpoch) return
+      if (!isMounted() || epoch !== importEpoch) return
       clear(importResults)
       importResults.appendChild(emptyBlock('扫描失败', e.message, null, 'warning'))
       setHint(importHint, '扫描失败：' + e.message, 'bad')
     } finally {
-      if (!disposed && epoch === importEpoch) imp.loading = false
+      if (isMounted() && epoch === importEpoch) imp.loading = false
     }
   }
   function renderImportResults() {
@@ -1602,7 +1585,7 @@ function buildView(ctx, container, initialTab) {
         group: '',
         mc
       })
-      if (disposed) return
+      if (!isMounted()) return
       item.imported = true
       const instance = result?.instance
       notify('已导入：' + (instance?.name || item.name || item.versionId), 'ok')
@@ -1610,7 +1593,7 @@ function buildView(ctx, container, initialTab) {
       await reloadState()
       if (instance?.id) await openInstance(instance.id)
     } catch (e) {
-      if (disposed) return
+      if (!isMounted()) return
       importError.textContent = '导入失败：' + e.message; show(importError, true)
       if (mcError && e.code === 'INVALID_MC_VERSION') { mcError.textContent = e.message; show(mcError, true) }
       if (mcInput && e.code === 'MC_VERSION_REQUIRED') mcInput.focus?.()
@@ -1623,7 +1606,7 @@ function buildView(ctx, container, initialTab) {
   // 全量任务列表混在一起。
   function handleFinished(items) {
     for (const job of items) {
-      if (!FINISHED.has(job.status)) continue
+      if (!FINISHED.has(job.status) || packJobWatches.has(job.id)) continue
       const key = job.id + '|' + job.status
       if (notified.has(key)) continue
       notified.add(key)
@@ -1631,27 +1614,41 @@ function buildView(ctx, container, initialTab) {
       else if (job.status === 'failed') notify('任务失败：' + (job.error || jobName(job)), 'err')
     }
   }
-  async function refreshJobs() {
-    if (disposed || jobsBusy) return
-    jobsBusy = true
+  function refreshJobs(afterMutation = false) {
+    if (!isVisible()) return
+    if (jobsPending) {
+      if (!afterMutation) return jobsPending
+      if (!jobsAfterMutation) {
+        jobsAfterMutation = jobsPending.then(() => {
+          jobsAfterMutation = null
+          return refreshJobs()
+        })
+      }
+      return jobsAfterMutation
+    }
+    jobsPending = loadJobs(jobsEpoch).finally(() => { jobsPending = null })
+    return jobsPending
+  }
+  async function loadJobs(epoch) {
     try {
       const data = await ctx.api.jobs()
-      if (disposed) return
+      if (!isVisible() || epoch !== jobsEpoch) return null
       const items = Array.isArray(data?.items) ? data.items : []
       if (!jobsStarted) {
         jobsStarted = true
         for (const job of items) if (FINISHED.has(job.status)) notified.add(job.id + '|' + job.status)
       }
       handleFinished(items)
-      for (const cardObj of inlineCards) {
-        const id = cardObj.id()
-        const job = id ? items.find((item) => item.id === id) : null
-        if (job) cardObj.update(job)
-      }
+      const jobs = new Map(items.map((job) => [job.id, job]))
+      for (const cardObj of inlineCards) cardObj.update(jobs.get(cardObj.id()))
+      updatePackWatches(jobs)
+      return items
     } catch (e) {
-      if (!disposed && !jobsErrorShown) { jobsErrorShown = true; notify('无法获取任务列表：' + e.message, 'err') }
-    } finally {
-      jobsBusy = false
+      if (isVisible() && epoch === jobsEpoch) {
+        if (!jobsErrorShown) { jobsErrorShown = true; notify('无法获取任务列表：' + e.message, 'err') }
+        updatePackWatches(null, e)
+      }
+      return null
     }
   }
   // ---------------- 页头 / 分页 / 组装 ----------------
@@ -1662,7 +1659,10 @@ function buildView(ctx, container, initialTab) {
     if (id === 'pack') {
       syncPackInstance()
       refreshCfGuide()
-      if (pack.mode === 'search' && !search.loaded && !search.loading && !search.error) void searchPacks()
+      if (pack.mode === 'search') {
+        void loadPackVersionOptions()
+        if (!search.loaded && !search.loading && !search.error) void searchPacks()
+      }
     }
   }
   const tabs = seg([['create', '新建实例'], ['pack', '整合包'], ['import', '导入已有']], 'create', switchTab, { title: '安装方式' })
@@ -1683,11 +1683,9 @@ function buildView(ctx, container, initialTab) {
   }
   toggleLoaderFields()
   loadVersions(form.versionType)
-  loadPackVersionOptions()
   updatePackFilterLine()
   refreshCfGuide()
-  refreshJobs()
-  jobsTimer = setInterval(refreshJobs, JOBS_POLL_MS)
+  resume()
 
   // 下载中心 → 新建实例：载入已下载的本地整合包；auto 时直接开始安装。
   const pending = ctx.takePendingPackInstall?.() || null
@@ -1701,8 +1699,8 @@ function buildView(ctx, container, initialTab) {
       packPathInput.value = pending.path
       packPathInput.title = pending.path
       setHint(packInspectHint, '正在解析下载中心载入的整合包…')
-      void inspectPack(pending.path).then(() => {
-        if (disposed || !pack.meta) return
+      void inspectPack(pending.path).then((ready) => {
+        if (!ready || !isMounted() || pack.path !== pending.path) return
         if (pending.auto) void installPack()
         else notify('已载入整合包，确认安装设置后点击「安装整合包」', 'ok')
       })
@@ -1714,18 +1712,36 @@ function buildView(ctx, container, initialTab) {
   // 用户松手后马上看到真实进度，而不是先静默上传再跳页。
   const droppedFile = ctx.takePendingPackFile?.() || null
   if (droppedFile) void importFile(droppedFile)
+  function pause() {
+    if (jobsPaused) return
+    jobsPaused = true
+    jobsEpoch++
+    clearInterval(jobsTimer)
+    jobsTimer = null
+  }
+  function resume() {
+    if (!jobsPaused || !isMounted() || container.closest('[hidden]')) return
+    jobsPaused = false
+    void refreshJobs(true)
+    jobsTimer = setInterval(() => {
+      if (!isMounted()) dispose()
+      else void refreshJobs()
+    }, JOBS_POLL_MS)
+  }
+  function dispose() {
+    if (disposed) return
+    pause()
+    disposed = true
+    packJobWatches.clear()
+    try { packVersionCombo.destroy() } catch {}
+    root.remove()
+  }
   return {
     /** 整页拖入的整合包：切换到本地文件并上传；返回上传 Promise 便于去重。 */
     importFile,
     isImporting: () => pack.busy === true,
-    dispose() {
-      if (disposed) return
-      disposed = true
-      if (jobsTimer) clearInterval(jobsTimer)
-      jobsTimer = null
-      stopPackWatches()
-      try { packVersionCombo.destroy() } catch {}
-      root.remove()
-    }
+    pause,
+    resume,
+    dispose
   }
 }

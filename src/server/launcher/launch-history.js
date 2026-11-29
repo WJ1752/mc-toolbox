@@ -80,16 +80,18 @@ function makeSnapshot(inst, runtime, capturedAt = Date.now(), { signal } = {}) {
   }))
 }
 
-export function beginLaunchAttempt(inst, startedAt = Date.now()) {
-  const data = historyStore()
+export function beginLaunchAttempt(inst, startedAt = Date.now(), { world } = {}) {
+  const previous = historyStore().instances[inst.id]
   const id = crypto.randomUUID()
-  const previousBaseline = data.instances[inst.id]?.baseline || null
+  const previousBaseline = previous?.baseline || null
   const record = {
+    ...previous,
     baseline: previousBaseline,
     attempt: {
       id,
       status: 'preparing',
       startedAt,
+      ...(world === undefined ? {} : { world }),
       capturedAt: 0,
       snapshot: null,
       previousBaseline,
@@ -154,6 +156,36 @@ export function updateLaunchAttempt(inst, attemptId, { status, failure = null } 
   }
   saveRecord(inst, record)
   return true
+}
+
+export function recordWorldQuickPlayJoin(inst, attemptId) {
+  const record = historyStore().instances[inst.id]
+  const attempt = record?.attempt
+  if (!attempt || attempt.id !== attemptId || !attempt.world || attempt.worldConfirmedAt) return false
+  attempt.worldConfirmedAt = Date.now()
+  record.recentWorld = {
+    instanceId: inst.id,
+    world: attempt.world,
+    confirmedAt: attempt.worldConfirmedAt,
+    signal: 'world-joined'
+  }
+  saveRecord(inst, record)
+  return true
+}
+
+// 只读取启动历史，详情页无需解析版本清单或扫描存档。
+export function getRecentWorld(instanceId) {
+  const { instances } = historyStore()
+  if (instanceId !== undefined) {
+    const recent = instances[instanceId]?.recentWorld
+    return recent ? { ...recent } : null
+  }
+  let newest = null
+  for (const record of Object.values(instances)) {
+    const recentWorld = record?.recentWorld
+    if (recentWorld && (!newest || recentWorld.confirmedAt > newest.confirmedAt)) newest = recentWorld
+  }
+  return newest ? { ...newest } : null
 }
 
 export function promoteLaunchAttempt(inst, attemptId, succeededAt = Date.now()) {

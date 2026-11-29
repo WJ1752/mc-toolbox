@@ -37,6 +37,7 @@ function upload(url, file, { onProgress, fieldHeaders = {} } = {}) {
 export const launcherApi = {
   bootstrap: () => api.get('/api/launcher/bootstrap'),
   status: () => api.get('/api/launcher/status'),
+  runtimeStatus: (instanceId = '') => api.get('/api/launcher/status' + qs({ compact: 1, instanceId })),
   running: (force = false) => api.get('/api/launcher/running' + (force ? '?force=1' : '')),
   settings: () => api.get('/api/launcher/settings'),
   saveSettings: (patch) => api.put('/api/launcher/settings', patch),
@@ -49,11 +50,12 @@ export const launcherApi = {
   selectInstance: (id) => api.post(`/api/launcher/instances/${encodeURIComponent(id)}/select`),
   repairInstance: (id) => api.post(`/api/launcher/instances/${encodeURIComponent(id)}/repair`),
 
-  launch: (id, accountId = '') => api.post(`/api/launcher/instances/${encodeURIComponent(id)}/launch`, { accountId }),
+  launch: (id, accountId = '', world) => api.post(`/api/launcher/instances/${encodeURIComponent(id)}/launch`, { accountId, world }),
   stop: (id, force = true) => api.post(`/api/launcher/instances/${encodeURIComponent(id)}/stop`, { force }),
   cancelLaunch: (id) => api.post(`/api/launcher/instances/${encodeURIComponent(id)}/launch/cancel`, {}),
   launchState: (id) => api.get(`/api/launcher/instances/${encodeURIComponent(id)}/status`),
   launchComparison: (id) => api.get(`/api/launcher/instances/${encodeURIComponent(id)}/launch-comparison`),
+  supportReport: (id, options = {}) => api.get(`/api/launcher/instances/${encodeURIComponent(id)}/support-report${qs(options)}`),
   preview: (id) => api.get(`/api/launcher/instances/${encodeURIComponent(id)}/preview`),
   instanceStatus: (id) => api.get(`/api/launcher/instances/${encodeURIComponent(id)}/status`),
   liveLog: (id, after = 0) => api.get(`/api/launcher/instances/${encodeURIComponent(id)}/log?after=${Number(after) || 0}`),

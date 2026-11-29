@@ -127,6 +127,7 @@ on('PUT', '/api/settings', async (req) => {
   const next = deepMerge(current, body)
   next.version = DEFAULT_SETTINGS.version
   await store.set('settings', next)
+  if (body.community) community.configure(next.community)
   // 「启动后自动监测」在设置页是即时保存的开关；这里同步启停引擎，
   // 否则要重启整个工具箱才生效。
   if (!!next.monitor?.autoStart !== !!current.monitor?.autoStart) {

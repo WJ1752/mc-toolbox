@@ -97,7 +97,7 @@ const state = {
   detectionErrorShown: false,
   stoppingIds: new Set(),
   jobs: [],
-  communityJobs: [],
+  activeCommunityJobs: 0,
   detail: null,
   detailToken: 0,
   tab: 'overview',
@@ -124,9 +124,10 @@ const state = {
   // 启动进度：按 instanceId 保存 GET /instances/:id/status 返回的 launch 状态。
   // 与 state.detail 分离，切换 tab / 重绘 hero 时不会丢失。
   launchStates: new Map(),
-  launchInflight: new Map(),
   launchErrorToasts: new Map(),
   overviewLaunchSlot: null,
+  recentWorld: null,
+  recentWorldSlot: null,
   runningPanelSlot: null,
   pollTimer: null,
   backgroundTimer: null,
@@ -143,8 +144,7 @@ let countEl = null
 let runCountEl = null
 let navWrapEl = null
 let searchInputEl = null
-let lastPollAt = 0
-let lastLaunchPollAt = 0
+let pendingPoll = null
 // 整页拖放遮罩：外部文件拖入时显示「松开以安装整合包」。
 // 浏览器在拖拽取消、拖出窗口或窗口失焦时不保证触发 dragleave，因此除了
 // 事件计数，还用看门狗定时器自愈，避免遮罩永久卡住页面。
@@ -390,7 +390,11 @@ function onLaunchStateChanged(instanceId, prev, next) {
   const inst = state.instances.find((item) => item.id === instanceId) ||
     (state.selectedId === instanceId ? selectedInstance() : null)
   if (next.status === 'failed') {
-    notifyLaunchFailure(instanceId, inst, normalizeLaunchError(next.error, { message: '游戏启动失败' }))
+    if (next.error?.actions?.includes('launch-normal') && state.active && instanceId === state.selectedId) {
+      showLaunchError(next.error, inst)
+    } else {
+      notifyLaunchFailure(instanceId, inst, normalizeLaunchError(next.error, { message: '游戏启动失败' }))
+    }
   } else if (next.status === 'running' && ['preparing', 'spawning'].includes(prev.status)) {
     toast('Minecraft 已启动', 'ok')
   } else if (next.status === 'cancelled' && ['preparing', 'spawning'].includes(prev.status)) {
@@ -403,39 +407,6 @@ function notifyLaunchFailure(instanceId, inst, info) {
   if (Date.now() - last < 5000) return
   state.launchErrorToasts.set(instanceId, Date.now())
   toast(`「${inst?.name || '实例'}」启动失败：${info?.message || '请查看诊断信息'}`, 'err')
-}
-
-/** 拉取单个实例的 status（含 launch），并发去重，失败静默。 */
-function fetchLaunchState(instanceId, { notify = true } = {}) {
-  if (!instanceId) return Promise.resolve(null)
-  const inflight = state.launchInflight.get(instanceId)
-  if (inflight) return inflight
-  let task = null
-  // 契约里的客户端方法叫 launchState；旧别名 instanceStatus 也保留兼容。
-  const request = typeof api.launchState === 'function'
-    ? api.launchState(instanceId)
-    : api.instanceStatus(instanceId)
-  task = request
-    .then((data) => {
-      if (data?.launch) {
-        rememberLaunch(instanceId, data.launch, { notify })
-      } else {
-        // 服务端没有 launch（旧版本或实例已被清理）：清除本地乐观状态，
-        // 否则会一直停留在“准备启动中”。
-        const stored = state.launchStates.get(instanceId)
-        if (stored?.local) {
-          state.launchStates.delete(instanceId)
-          if (instanceId === state.selectedId && state.view === 'instance') updateHeroRuntime()
-        }
-      }
-      return data
-    })
-    .catch(() => null)
-    .finally(() => {
-      if (state.launchInflight.get(instanceId) === task) state.launchInflight.delete(instanceId)
-    })
-  state.launchInflight.set(instanceId, task)
-  return task
 }
 
 /**
@@ -504,6 +475,11 @@ function pageCtx() {
     openPath,
     pickFile,
     pickDir,
+    sessionStatus: (id) => {
+      const session = sessionOf(id)
+      return { session, running: isRunningSession(session) }
+    },
+    launchWorld: (inst, world) => launchInstance(inst, world),
     getState: () => ({
       instances: state.instances,
       selectedId: state.selectedId,
@@ -568,12 +544,9 @@ export async function initLauncherPage(pageHelpers = {}) {
   } catch (e) {
     state.error = e.message
     state.loading = false
+    renderSidebar()
   }
-  renderSidebar()
-  if (state.instances.length && state.selectedId) await loadDetail(state.selectedId, { render: false })
   renderMain()
-  // 启动时就先拉一次好友提示计数，侧边栏不必等第一次 activate 才出现提示标。
-  void pollFriendsNotifications()
   state.ready = true
   if (state.settings?.needsSetup) setTimeout(() => openSetup(), 320)
   // 启动器自身更新：按设置自动检查一次，发现新版本时右下角弹提示卡片。
@@ -776,6 +749,7 @@ async function loadBootstrap({ silent = false } = {}) {
   state.accounts = data.accounts || { selected: '', items: [] }
   state.community = data.community || null
   state.sessions = data.sessions || []
+  state.recentWorld = data.recentWorld || null
   state.detection = data.detection || null
   if (state.detection?.error && !state.detectionErrorShown) {
     state.detectionErrorShown = true
@@ -982,8 +956,6 @@ async function selectInstance(id, { tab = 'overview' } = {}) {
   if (state.view === 'instance' && state.selectedId === id) {
     renderHeroAndTabs()
   }
-  // detail 里没有 launch 时（旧服务端/首次加载），再单独拉一次启动状态。
-  if (!launchOf(id)) void fetchLaunchState(id, { notify: false })
 }
 
 /* ------------------------------------------------------------------ */
@@ -1535,6 +1507,8 @@ function launchErrorActionButton(action, info, inst, onAction) {
   switch (action) {
     case 'repair':
       return btn('检查并修复文件', { size: 'sm', iconName: 'refresh', onClick: fire('repair', () => repairInstance(inst)) })
+    case 'launch-normal':
+      return btn('普通启动', { size: 'sm', iconName: 'play', onClick: fire('launch-normal', () => launchInstance(inst)) })
     case 'select-java':
       return btn('选择 Java', { size: 'sm', iconName: 'java', onClick: fire('select-java', () => openInstanceSettings(inst)) })
     case 'open-game-dir': {
@@ -1757,6 +1731,9 @@ async function renderOverview(container, inst) {
   state.overviewLaunchSlot = launchSlot
   left.appendChild(launchSlot)
   paintOverviewLaunchPanel(launchSlot, inst)
+  state.recentWorldSlot = h('div', { hidden: true })
+  left.appendChild(state.recentWorldSlot)
+  paintRecentWorld()
 
   // Runtime console / crash
   if (isRunningSession(session)) {
@@ -2087,7 +2064,7 @@ async function launchSelected() {
   return await launchInstance(inst)
 }
 
-async function launchInstance(inst) {
+async function launchInstance(inst, world) {
   if (!inst) { showView('install'); return }
   // 未安装完成也允许发起一次启动：后端会返回 VERSION_JSON_MISSING /
   // MISSING_FILES 等结构化错误，前端给出「检查并修复文件」等操作，
@@ -2123,12 +2100,12 @@ async function launchInstance(inst) {
     }, { notify: false })
     updateHeroRuntime()
 
-    const result = await api.launch(inst.id, account.id)
+    const result = await api.launch(inst.id, account.id, world)
     if (result?.launch) rememberLaunch(inst.id, result.launch, { notify: false })
     toast('正在启动 Minecraft…', 'ok')
     await pollStatus(true)
     // hero 常驻，切到日志 tab 不会丢失进度块；不在实例页时不操作隐藏的 tab。
-    if (state.view === 'instance') setTab('logs')
+    if (state.view === 'instance' && state.selectedId === inst.id) setTab('logs')
     if (state.settings?.closeOnLaunch) {
       setTimeout(() => { try { navigator.sendBeacon('/api/shutdown') } catch {} }, 2500)
     }
@@ -2813,28 +2790,25 @@ async function openLauncherSettings(section = 'launcher-root') {
 /* ------------------------------------------------------------------ */
 
 async function pollStatus(force = false) {
-  if (!state.active && !force) return
-  if (!force && Date.now() - lastPollAt < 1200) return
-  lastPollAt = Date.now()
-  // 选中实例的启动状态单独节流拉取，并与全局状态并行；失败静默。
-  const launchId = state.selectedId
-  const wantLaunch = !!launchId && (force || Date.now() - lastLaunchPollAt >= 1800)
-  let launchTask = null
-  if (wantLaunch) {
-    lastLaunchPollAt = Date.now()
-    launchTask = fetchLaunchState(launchId, { notify: true })
-  }
+  if (pendingPoll && !force) return
+  const request = {}
+  pendingPoll = request
+  const launchId = state.active ? state.selectedId : ''
   try {
-    const [data, community] = await Promise.all([
-      api.status(),
-      api.communityJobs().catch(() => ({ items: [] })),
-      launchTask || Promise.resolve(null)
-    ])
+    const data = await api.runtimeStatus(launchId)
+    if (pendingPoll !== request) return
+    if (data.launch) rememberLaunch(launchId, data.launch)
     const previousSessions = state.sessions
     state.sessions = data.sessions || []
     state.detection = data.detection || state.detection
     state.jobs = data.jobs || []
-    state.communityJobs = community.items || []
+    state.activeCommunityJobs = data.activeCommunityJobs
+    const recent = data.recentWorld
+    if (recent?.instanceId !== state.recentWorld?.instanceId || recent?.world !== state.recentWorld?.world) {
+      state.recentWorld = recent
+      paintRecentWorld()
+    }
+    if (!state.active) { emitStatus(); return }
     for (const id of [...state.stoppingIds]) {
       if (!state.sessions.some((item) => item.instanceId === id && isRunningSession(item))) state.stoppingIds.delete(id)
     }
@@ -2856,13 +2830,31 @@ async function pollStatus(force = false) {
     paintRunningPanel()
     detectJobChanges()
     emitStatus()
-  } catch {}
+  } catch {} finally {
+    if (pendingPoll === request) pendingPoll = null
+  }
+}
+
+function paintRecentWorld() {
+  const slot = state.recentWorldSlot
+  if (!slot?.isConnected) return
+  const recent = state.recentWorld
+  const inst = state.instances.find(item => item.id === recent?.instanceId)
+  slot.hidden = !inst
+  if (!inst) { slot.replaceChildren(); return }
+  slot.replaceChildren(ui.sectionCard({
+    title: '最近启动的世界',
+    body: ui.kvRow(inst.name, recent.world),
+    actions: btn('再次进入', { size: 'sm', iconName: 'play', onClick: async () => {
+      if (state.selectedId !== inst.id) await selectInstance(inst.id)
+      if (state.selectedId === inst.id) await launchInstance(inst, recent.world)
+    } })
+  }))
 }
 
 function detectJobChanges() {
   const active = state.jobs.filter((job) => ['queued', 'running', 'installing', 'cancelling'].includes(job.status))
-  const communityActive = (state.communityJobs || []).filter((job) => ['queued', 'running', 'installing'].includes(job.status))
-  const totalActive = active.length + communityActive.length
+  const totalActive = active.length + state.activeCommunityJobs
   let finished = null
   for (const job of state.jobs) {
     const prev = state.lastJobState.get(job.id)
@@ -2913,7 +2905,7 @@ function emitStatus() {
   const running = state.sessions.filter(isRunningSession)
   const selectedSession = sessionOf(state.selectedId)
   const activeJobs = state.jobs.filter((job) => ['queued', 'running', 'installing'].includes(job.status)).length +
-    (state.communityJobs || []).filter((job) => ['queued', 'running', 'installing'].includes(job.status)).length
+    state.activeCommunityJobs
   bus.emit('launcher:status', {
     runningCount: running.length,
     activeJobs,
@@ -2941,18 +2933,7 @@ function stopBackgroundStatus() {
 
 function startBackgroundStatus() {
   stopBackgroundStatus()
-  state.backgroundTimer = setInterval(async () => {
-    try {
-      const [data, community] = await Promise.all([
-        api.status(),
-        api.communityJobs().catch(() => ({ items: [] }))
-      ])
-      state.sessions = data.sessions || []
-      state.jobs = data.jobs || []
-      state.communityJobs = community.items || []
-      emitStatus()
-    } catch {}
-  }, 10000)
+  state.backgroundTimer = setInterval(() => pollStatus(), 10000)
 }
 
 /* ------------------------------------------------------------------ */
@@ -2960,31 +2941,32 @@ function startBackgroundStatus() {
 /* ------------------------------------------------------------------ */
 
 async function activate() {
+  if (state.active) return
   state.active = true
   stopBackgroundStatus()
   rootEl.hidden = false
   if (!state.ready) return
   startPolling()
   startFriendsNotifier()
-  if (state.view === 'instance') {
-    if (state.selectedId) {
-      await loadDetail(state.selectedId, { render: false })
-      // 启动状态在后台拉取，hero 重绘后再补进度块，不阻塞页面。
-      if (!launchOf(state.selectedId)) void fetchLaunchState(state.selectedId, { notify: false })
-      renderMain()
-    } else {
-      renderMain()
-    }
+  if (state.view === 'install') state.installController?.resume?.()
+  if (state.view === 'downloads') state.downloadsController?.resume?.()
+  if (state.view === 'instance' && state.selectedId) {
+    const id = state.selectedId
+    await loadDetail(id, { render: false })
+    if (state.active && state.view === 'instance' && state.selectedId === id) renderMain()
   }
   emitStatus()
 }
 
 function deactivate() {
+  pendingPoll = null
   state.active = false
   state.pendingPackFile = null
   hideDropOverlay()
   stopPolling()
   stopFriendsNotifier()
+  state.installController?.pause?.()
+  state.downloadsController?.pause?.()
   destroyContent()
   startBackgroundStatus()
 }

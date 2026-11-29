@@ -7,6 +7,7 @@
 //   - 所有失败都转换成 createLaunchError 的中文结构化错误（code/detail/missing/paths/actions）。
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import {
@@ -24,17 +25,25 @@ import {
   buildLaunchPlan,
   previewCommand,
   requiredJavaMajor,
+  resolveWorldQuickPlayArguments,
   javaCompatible,
   analyzeCrash
 } from './launch-plan.js'
 import { javaForInstance, discoverJava } from './java.js'
+import {
+  confirmWorldQuickPlayJoin,
+  observeWorldQuickPlayJoin,
+  validateWorldQuickPlay,
+  worldQuickPlayError
+} from './world-quick-play.js'
 import { looksLikeClientReady, looksLikeWindowReady, watchProcessWindow } from './game-window.js'
 import { getSelectedAccount, ensureFreshAccount, ensureAuthlibInjector } from './accounts.js'
 import {
   beginLaunchAttempt,
   captureLaunchAttempt,
   updateLaunchAttempt,
-  promoteLaunchAttempt
+  promoteLaunchAttempt,
+  recordWorldQuickPlayJoin
 } from './launch-history.js'
 import {
   LAUNCH_PHASES,
@@ -110,8 +119,8 @@ function sessionSnapshot(session) {
 /* ------------------------------------------------------------------ */
 
 function instanceCandidates() {
-  return listInstances().map((inst) => {
-    const paths = inst.paths || instancePaths(inst)
+  return listInstances({ includePaths: false }).map((inst) => {
+    const paths = instancePaths(inst)
     return {
       id: inst.id,
       name: inst.name,
@@ -238,7 +247,15 @@ function splitChunk(buffer, session, kind) {
   for (const line of parts) {
     if (line === '') continue
     const pretty = prettyGameLine(line, session)
-    if (pretty !== null && pretty !== '') pushLine(session, pretty, kind)
+    if (pretty === null || pretty === '') continue
+    pushLine(session, pretty, kind)
+    const probe = session.worldQuickPlay
+    if (kind !== 'out' || !probe || session.exited || session.stopping) continue
+    const isXmlMessage = /^\s*<log4j:Message>/.test(line)
+    if (!observeWorldQuickPlayJoin(probe, pretty, isXmlMessage ? session.xmlThread : undefined, session.xmlLevel)) continue
+    probe.confirmation = confirmWorldQuickPlayJoin(probe.file, probe.world).then((confirmed) => {
+      if (confirmed) recordWorldQuickPlayJoin(session.inst, session.launchAttemptId)
+    }).catch(() => {})
   }
 }
 
@@ -586,7 +603,33 @@ async function findLogConfig(paths, version) {
   return ''
 }
 
-async function assemblePlan(inst, paths, versionInfo, java, javaMajor, launchAccount, signal) {
+function instanceLaunchOptions(inst, world) {
+  return {
+    minMemory: inst.memory.min,
+    maxMemory: inst.memory.max,
+    width: inst.width,
+    height: inst.height,
+    fullscreen: inst.fullscreen,
+    server: world === undefined && inst.autoConnect ? inst.server : '',
+    world,
+    jvmArgs: inst.jvmArgs || getSettings().jvmArgs,
+    gameArgs: inst.gameArgs || getSettings().gameArgs,
+    mc: inst.mc
+  }
+}
+
+async function resolveWorldLaunch(inst, paths, world) {
+  await validateWorldQuickPlay(paths, world)
+  const versionInfo = await resolveVersion(inst, paths)
+  const options = {
+    ...instanceLaunchOptions(inst, world),
+    quickPlayPath: `./.mc-toolbox-quick-play-${randomUUID()}.json`
+  }
+  resolveWorldQuickPlayArguments(versionInfo.version, { options, paths })
+  return { versionInfo, options }
+}
+
+async function assemblePlan(inst, paths, versionInfo, java, javaMajor, launchAccount, signal, options = instanceLaunchOptions(inst)) {
   const { version, chain, rootId } = versionInfo
   const clientJarVersion = versionJarFor(version, rootId)
   const clientJar = resolveClientJar(paths, clientJarVersion)
@@ -604,17 +647,7 @@ async function assemblePlan(inst, paths, versionInfo, java, javaMajor, launchAcc
   const plan = buildLaunchPlan({
     version,
     paths: varsPaths,
-    options: {
-      minMemory: inst.memory.min,
-      maxMemory: inst.memory.max,
-      width: inst.width,
-      height: inst.height,
-      fullscreen: inst.fullscreen,
-      server: inst.autoConnect ? inst.server : '',
-      jvmArgs: inst.jvmArgs || getSettings().jvmArgs,
-      gameArgs: inst.gameArgs || getSettings().gameArgs,
-      mc: inst.mc
-    },
+    options,
     account: launchAccount
   })
   plan.javaMajor = javaMajor
@@ -664,7 +697,7 @@ function missingFiles(inst, plan, paths) {
  * optional `instance` lets tests exercise the version check without touching
  * the shared launcher store.
  */
-export async function prepareLaunch(instanceId, { accountId = '', signal, account = null, java = null, instance = null } = {}) {
+export async function prepareLaunch(instanceId, { accountId = '', signal, account = null, java = null, instance = null, world } = {}) {
   const inst = instance || findInstance(instanceId)
   if (!inst) throw new Error('实例不存在')
   const knownPaths = instancePaths(inst)
@@ -678,11 +711,12 @@ export async function prepareLaunch(instanceId, { accountId = '', signal, accoun
   if (!isInstalled(inst)) {
     throw new Error('实例尚未安装完成，请先等待安装或执行“检查并修复文件”')
   }
+  const worldLaunch = world === undefined ? null : await resolveWorldLaunch(inst, knownPaths, world)
   const paths = ensureInstanceDirs(inst)
   const launchAccount = await resolveAccount(inst, { accountId, account })
-  const versionInfo = await resolveVersion(inst, paths)
+  const versionInfo = worldLaunch?.versionInfo || await resolveVersion(inst, paths)
   const { java: pickedJava, javaMajor } = await resolveJavaRuntime(inst, versionInfo.version, paths, { java })
-  const plan = await assemblePlan(inst, paths, versionInfo, pickedJava, javaMajor, launchAccount, signal)
+  const plan = await assemblePlan(inst, paths, versionInfo, pickedJava, javaMajor, launchAccount, signal, worldLaunch?.options)
   plan.missing = missingFiles(inst, plan, paths)
   return plan
 }
@@ -1022,6 +1056,10 @@ function exitDetail(code, signal, crash) {
 async function handleGameExit(session, code, signal) {
   if (session.exited) return
   session.exited = true
+  const probe = session.worldQuickPlay
+  if (probe) {
+    void Promise.resolve(probe.confirmation).then(() => fsp.unlink(probe.file)).catch(() => {})
+  }
   session.exitCode = code
   session.endedAt = Date.now()
   const stoppedByUser = session.stopping === true
@@ -1163,7 +1201,7 @@ function finalizeCancel(state, session) {
   })
 }
 
-async function runLaunchPreparation(instanceId, state, session, inst, { accountId = '' } = {}) {
+async function runLaunchPreparation(instanceId, state, session, inst, { accountId = '', worldLaunch = null } = {}) {
   const signal = state.controller.signal
   try {
     await ensureSessionLog(session)
@@ -1179,7 +1217,7 @@ async function runLaunchPreparation(instanceId, state, session, inst, { accountI
     session.paths = paths
     state.logFile = session.logFile
     setPhase(state, 'version', '正在解析版本与继承链…')
-    const versionInfo = await resolveVersion(inst, paths)
+    const versionInfo = worldLaunch?.versionInfo || await resolveVersion(inst, paths)
     signal.throwIfAborted()
     pushLine(session, `[准备] 版本：${versionInfo.rootId || inst.versionId}（${versionInfo.chain.length} 层继承）`)
 
@@ -1193,7 +1231,7 @@ async function runLaunchPreparation(instanceId, state, session, inst, { accountI
     pushLine(session, `[准备] Java ${javaInfo.java.version || javaInfo.java.major} · ${javaInfo.java.path}`)
 
     setPhase(state, 'java', '正在生成启动参数…')
-    const plan = await assemblePlan(inst, paths, versionInfo, javaInfo.java, javaInfo.javaMajor, launchAccount, signal)
+    const plan = await assemblePlan(inst, paths, versionInfo, javaInfo.java, javaInfo.javaMajor, launchAccount, signal, worldLaunch?.options)
     signal.throwIfAborted()
     session.command = plan.preview
     state.clientJar = plan.clientJar
@@ -1201,7 +1239,7 @@ async function runLaunchPreparation(instanceId, state, session, inst, { accountI
       const captured = await captureLaunchAttempt(inst, session.launchAttemptId, {
         javaPath: javaInfo.java.path,
         javaMajor: javaInfo.java.major,
-        jvmArgs: inst.jvmArgs || getSettings().jvmArgs
+        jvmArgs: worldLaunch?.options.jvmArgs ?? (inst.jvmArgs || getSettings().jvmArgs)
       }, { signal })
       session.launchAttemptCaptured = captured.ok === true
       if (!captured.ok && !captured.stale) pushLine(session, `[对比] 无法保存本次模组快照：${captured.error?.message || '未知错误'}`, 'warn')
@@ -1246,6 +1284,22 @@ async function runLaunchPreparation(instanceId, state, session, inst, { accountI
     })
     setProgress(state, 100, 'natives 准备完成')
     signal.throwIfAborted()
+
+    // 存档可能在准备文件和 natives 时被移动，在拉起 Java 前再次核对。
+    if (worldLaunch) {
+      await validateWorldQuickPlay(paths, worldLaunch.options.world)
+      signal.throwIfAborted()
+      if (plan.quickPlayPath) {
+        session.worldQuickPlay = {
+          file: path.join(paths.gameDir, plan.quickPlayPath),
+          world: worldLaunch.options.world,
+          player: plan.vars.auth_player_name,
+          integratedServer: false,
+          joinObserved: false,
+          confirmation: null
+        }
+      }
+    }
 
     // 6. spawn
     setPhase(state, 'spawn', '正在启动 Java 进程…')
@@ -1351,7 +1405,7 @@ function makeSession(inst, paths) {
  * Spawn the game. Returns a session snapshot immediately: preparation runs in
  * the background and is observable through launchStatus().launch / readLog().
  */
-export async function startInstance(instanceId, { accountId = '', resolveServer } = {}) {
+export async function startInstance(instanceId, { accountId = '', resolveServer, world } = {}) {
   const active = launchStates.get(instanceId)
   if (active && ['preparing', 'spawning', 'running'].includes(active.status)) {
     const inst = active.session?.inst || findInstance(instanceId)
@@ -1379,6 +1433,10 @@ export async function startInstance(instanceId, { accountId = '', resolveServer 
     })
   }
 
+  if (world !== undefined && resolveServer) {
+    throw worldQuickPlayError('CONFLICT', '单人世界和多人直连不能同时启动。', '请选择一个启动目标。', instancePaths(inst))
+  }
+
   startingInstances.add(instanceId)
   try {
     // 启动前刷新进程表：启动器重启后内存里没有 session，但游戏可能还在跑。
@@ -1394,6 +1452,8 @@ export async function startInstance(instanceId, { accountId = '', resolveServer 
       })
     }
 
+    const paths = instancePaths(inst)
+    const worldLaunch = world === undefined ? null : await resolveWorldLaunch(inst, paths, world)
     if (resolveServer) {
       // 持锁恢复后再核对入服清单，服务器地址只对本次启动生效。
       const server = await withModUpdateLock(inst, () => resolveServer(inst))
@@ -1401,9 +1461,8 @@ export async function startInstance(instanceId, { accountId = '', resolveServer 
     } else {
       await recoverModUpdate(inst)
     }
-    const paths = instancePaths(inst)
     const session = makeSession(inst, paths)
-    session.launchAttemptId = beginLaunchAttempt(inst, session.startedAt)
+    session.launchAttemptId = beginLaunchAttempt(inst, session.startedAt, { world })
     sessions.set(instanceId, session)
 
     const state = {
@@ -1434,7 +1493,7 @@ export async function startInstance(instanceId, { accountId = '', resolveServer 
 
     pushLine(session, `准备启动 ${inst.name} · Minecraft ${inst.mc || '未知'}`)
     pushLine(session, `[准备] ${phaseLabel('account')}`)
-    void runLaunchPreparation(instanceId, state, session, inst, { accountId }).catch((e) => {
+    void runLaunchPreparation(instanceId, state, session, inst, { accountId, worldLaunch }).catch((e) => {
       // runLaunchPreparation 内部已兜底；这里只防止极端情况下出现未处理的 Promise 拒绝。
       try {
         if (!state.cancelled && state.status !== 'failed') failLaunch(state, session, e)

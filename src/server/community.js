@@ -378,6 +378,14 @@ export function listJobs() {
   return Array.from(jobs.values()).map(publicJob).reverse()
 }
 
+export function activeJobCount() {
+  let count = 0
+  for (const job of jobs.values()) {
+    if (['queued', 'running', 'installing'].includes(job.status)) count++
+  }
+  return count
+}
+
 export function getJob(id) {
   const j = jobs.get(id)
   return j ? publicJob(j) : null

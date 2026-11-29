@@ -415,8 +415,7 @@ function normalizeMemory(memory = {}) {
   return { min, max }
 }
 
-export function normalizeInstance(input = {}) {
-  const settings = getSettings()
+export function normalizeInstance(input = {}, settings = getSettings()) {
   const loader = LOADERS.some((item) => item.id === input.loader) ? input.loader : 'vanilla'
   const mc = String(input.mc || '').trim()
   return {
@@ -465,7 +464,7 @@ export function normalizeInstance(input = {}) {
 export function findInstance(id) {
   const data = getState()
   const inst = (data.instances || []).find((item) => item.id === id)
-  return inst ? normalizeInstance(inst) : null
+  return inst ? normalizeInstance(inst, data.settings) : null
 }
 
 export function hasVersionJson(inst) {
@@ -528,7 +527,7 @@ export function filterVisibleInstances(list, { includeInstalling = false } = {})
 export function listInstances({ includePaths = true, includeInstalling = false } = {}) {
   const data = getState()
   return filterVisibleInstances(data.instances, { includeInstalling })
-    .map((item) => normalizeInstance(item))
+    .map((item) => normalizeInstance(item, data.settings))
     .sort((a, b) => (b.lastPlayed || b.created) - (a.lastPlayed || a.created))
     .map((item) => includePaths ? publicInstance(item) : item)
 }
