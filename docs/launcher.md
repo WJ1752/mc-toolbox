@@ -190,6 +190,8 @@ v1.9.0 在 v1.8 启动器的基础上完成四项改造：PCL 风格 MC 版本�
 5. 任务由 `InstallJob` 管理：真实进度、日志环形缓冲、取消（AbortController + 杀安装器进程）、失败清理、完成后刷新实例。
 6. 在线整合包 `startOnlinePackInstall`：先解析项目版本下载地址，下载到 `cache/packs/<jobId>/` 并按大小/SHA-1/SHA-512 校验，再复用同一套整合包安装管线；任务阶段固定为 下载整合包 → 校验整合包 → 解析清单 → 安装加载器 → 下载模组 → 解压覆盖文件 → 完成，成功/失败/取消都删除缓存目录。
 
+v1.14.4 起，新安装实例会在安装收尾时为缺少 `options.txt` 的实例写入 `onboardAccessibility:false` 和 `narrator:0`。配置版本取自原版客户端 JAR 的 `world_version`，整合包和迁移提供的配置优先。
+
 ### 4.3 启动阶段、进度与错误
 
 `src/server/launcher/launch-phases.js`：
