@@ -49,7 +49,7 @@ import { pickJava } from './java.js'
 import {
   isSeedableMojmapsProfile, patchJarEntry, patchMojmapsProcessor, readJarJson, resolveMojmapsCoordinate
 } from './jar-patch.js'
-import { readZipIndex, extractZip } from '../pack-converter.js'
+import { extractZip } from '../pack-converter.js'
 import { hydrateCurseForgeFiles } from '../curseforge-pack.js'
 import { resolveOnlinePack } from './pack-online.js'
 import { packIdentity, packOverrides, manifestMods, localPackFiles, writePackMarker } from './pack-baseline.js'
@@ -1910,7 +1910,11 @@ async function downloadCurseForgePackFiles(job, meta, paths, { from, to, phase =
 async function extractPackOverrides(job, file, tempRoot, paths, meta, { from, to, phase = '解压整合包覆盖文件' }) {
   job.phaseLabel(phase, '正在解压 overrides')
   job.set(from, `${phase}…`, { indeterminate: false })
-  await extractZip(file, tempRoot, (ratio) => progressIn(job, from, to, ratio, phase), job.signal)
+  const free = await checkPackSpace(tempRoot, meta.space.unpackBytes + meta.space.overrideBytes, '整合包解压')
+  await extractZip(file, tempRoot, (ratio) => progressIn(job, from, to, ratio, phase), job.signal, {
+    maxUnpackBytes: free === null ? Number.MAX_SAFE_INTEGER : free - meta.space.overrideBytes,
+    maxEntryBytes: Infinity
+  })
   const copied = await copyPackOverrides(tempRoot, paths.gameDir, meta.kind, job, { overrides: meta.overrides })
   job.log(`覆盖文件已复制（${copied} 个）`)
 }
@@ -2193,8 +2197,8 @@ export function startOnlinePackInstall({
           const file = path.join(cacheRoot, filename)
           await cleanDeadPackDownloads(path.dirname(cacheRoot))
           const size = Number(pack.size) || 0
+          const freeBytes = await checkPackSpace(cacheRoot, size, '整包下载')
           if (size > 0) {
-            await checkPackSpace(cacheRoot, size, '整包下载')
             task.log(`整包下载 ${formatBytes(size)}；分块续传可能额外使用最多 ${formatBytes(size)}，解压空间将在读取清单后核对`)
           }
           task.phaseLabel('下载整合包', `${filename}${size ? ' · ' + formatBytes(size) : ''}`)
@@ -2202,6 +2206,7 @@ export function startOnlinePackInstall({
           await downloadFromMirrors([pack.url], file, {
             resumeDir: path.join(launcherRoot(), 'cache', 'pack-resume'),
             ...netOptions(task),
+            maxBytes: Math.min(freeBytes ?? Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER),
             size,
             sha1: pack.hashes?.sha1 || '',
             signal: task.signal,

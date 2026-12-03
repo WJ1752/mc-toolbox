@@ -290,11 +290,18 @@ test('startPackInstall 对缺失的本地整合包给出中文错误（保持原
   assert.equal(failed.phase, '准备')
 })
 
-test('startOnlinePackInstall 下载阶段失败后任务失败并清理缓存目录', async () => {
+test('startOnlinePackInstall 开始下载超过 4 GiB 的整合包，下载失败后清理缓存目录', async (t) => {
+  const packBytes = 5 * 1024 ** 3
+  t.mock.method(fsp, 'statfs', async () => ({ bavail: 4 * 1024 ** 2, bsize: 4096 }))
   const launcherDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mc-online-install-'))
   const previousRoot = process.env.MC_TOOLBOX_LAUNCHER_ROOT
   process.env.MC_TOOLBOX_LAUNCHER_ROOT = launcherDir
-  const server = http.createServer((_req, res) => {
+  const server = http.createServer((req, res) => {
+    if (req.headers.range === 'bytes=0-0') {
+      res.writeHead(206, { 'Content-Range': `bytes 0-0/${packBytes}`, 'Content-Length': '1', Connection: 'close' })
+      res.end('p')
+      return
+    }
     res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' })
     res.end('boom')
   })
@@ -315,7 +322,7 @@ test('startOnlinePackInstall 下载阶段失败后任务失败并清理缓存目
         url: `http://127.0.0.1:${port}/broken.mrpack`,
         filename: 'broken.mrpack',
         primary: true,
-        size: 4096
+        size: packBytes
       }]
     }
     const fetcher = async (url) => {
@@ -341,7 +348,7 @@ test('startOnlinePackInstall 下载阶段失败后任务失败并清理缓存目
       return job && ['failed', 'cancelled'].includes(job.status) ? job : null
     })
     assert.equal(failed.status, 'failed')
-    assert.match(failed.error, /下载失败|HTTP 500/)
+    assert.match(failed.error, /HTTP 500/)
     assert.equal(failed.phase, '下载整合包')
     assert.equal(failed.openWhenDone, true)
     assert.equal(await waitUntilGone(cacheDir), true, '失败后应删除 cache/packs/<jobId> 缓存目录')

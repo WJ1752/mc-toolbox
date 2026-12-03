@@ -70,7 +70,7 @@ import {
   getRunningDetectionStatus
 } from './launch.js'
 import { discoverJava, clearJavaCache } from './java.js'
-import { estimateInstallSpace } from './install-space.js'
+import { availableBytes, estimateInstallSpace } from './install-space.js'
 import { requiredJavaMajor } from './launch-plan.js'
 import { registerSkinApi } from './skins.js'
 import * as accounts from './accounts.js'
@@ -700,7 +700,11 @@ export function registerLauncherApi(on, { readBody }) {
   })
   on('POST', '/api/launcher/packs/upload', async (req, _p, query, res) => {
     const name = decodeURIComponent(String(req.headers['x-file-name'] || 'pack.mrpack'))
-    const uploaded = await receiveUploadedPack(req, name)
+    const freeBytes = await availableBytes(os.tmpdir())
+    const uploaded = await receiveUploadedPack(req, name, {
+      maxBytes: Math.min(freeBytes ?? Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER),
+      limitMessage: '整合包超过临时目录可用空间，请用「选择文件」从本机路径安装'
+    })
     try {
       return startPackInstall({
         source: uploaded.file,

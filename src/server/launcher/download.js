@@ -241,10 +241,7 @@ async function downloadRanged({ url, partial, total, threads, signal, headers = 
   // 块数至少 32 个，给后续增加连接留出余量；大文件仍用 8 MB 块控制请求数。
   const wantedChunks = resume ? 64 : Math.max(32, initial * 4)
   const chunkSize = Math.max(CHUNK_MIN, Math.min(CHUNK_MAX, Math.ceil(total / wantedChunks)))
-  const chunks = []
-  for (let start = 0; start < total; start += chunkSize) {
-    chunks.push({ start, end: Math.min(total - 1, start + chunkSize - 1) })
-  }
+  const chunkCount = Math.ceil(total / chunkSize)
   const handle = await fsp.open(partial, 'w')
   const abort = new AbortController()
   const combined = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal
@@ -263,7 +260,7 @@ async function downloadRanged({ url, partial, total, threads, signal, headers = 
   }, 1000)
 
   const finishIfIdle = () => {
-    if (!settled && active === 0 && (failure || nextIndex >= chunks.length)) {
+    if (!settled && active === 0 && (failure || nextIndex >= chunkCount)) {
       settled = true
       finishDownload()
     }
@@ -326,10 +323,11 @@ async function downloadRanged({ url, partial, total, threads, signal, headers = 
 
   const launch = () => {
     if (failure) return
-    while (active < workersWanted && nextIndex < chunks.length) {
-      const chunk = chunks[nextIndex++]
+    while (active < workersWanted && nextIndex < chunkCount) {
+      const start = nextIndex++ * chunkSize
+      const end = start + Math.min(chunkSize, total - start) - 1
       active++
-      runChunk(chunk).then(() => {
+      runChunk({ start, end }).then(() => {
         active--
         lastAt = Date.now()
         launch()
@@ -349,7 +347,7 @@ async function downloadRanged({ url, partial, total, threads, signal, headers = 
   let sampleBytes = 0
   let sampleAt = Date.now()
   const grow = setInterval(() => {
-    if (failure || nextIndex >= chunks.length) return
+    if (failure || nextIndex >= chunkCount) return
     const nowAt = Date.now()
     const elapsed = Math.max(0.5, (nowAt - sampleAt) / 1000)
     const networkBytes = received - restored

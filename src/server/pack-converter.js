@@ -1,6 +1,8 @@
 import { receiveUpload } from './upload.js'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
+import { Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
@@ -16,11 +18,12 @@ import { detectPackRuntime, mergeRuntime, findPackRoot } from './pack-runtime.js
 export { detectPackRuntime } from './pack-runtime.js'
 import { promisify } from 'node:util'
 import { resolveJava, validateMemory, writeLaunchFiles, bundleJavaRuntime } from './server-launch.js'
-const inflateRaw = promisify(zlib.inflateRaw)
+import { readZipDirectory, readZipEntryStart, readZipRange } from './zip.js'
 const deflateRaw = promisify(zlib.deflateRaw)
 
 const MAX_ARCHIVE_BYTES = 4 * 1024 * 1024 * 1024
 const MAX_UNPACK_BYTES = 8 * 1024 * 1024 * 1024
+const MAX_ZIP_ENTRY_BYTES = 512 * 1024 ** 2
 const MAX_ENTRIES = 200000
 
 const CRC_TABLE = (() => {
@@ -33,8 +36,8 @@ const CRC_TABLE = (() => {
   return table
 })()
 
-function crc32(buf) {
-  let c = 0xffffffff
+const crc32 = zlib.crc32 || function crc32(buf, previous = 0) {
+  let c = previous ^ 0xffffffff
   for (const byte of buf) c = CRC_TABLE[(c ^ byte) & 0xff] ^ (c >>> 8)
   return (c ^ 0xffffffff) >>> 0
 }
@@ -47,100 +50,112 @@ function safeRelativeName(name) {
   return parts.join('/')
 }
 
-function findEndOfCentralDirectory(buf) {
-  for (let i = buf.length - 22; i >= 0; i--) {
-    if (buf.readUInt32LE(i) === 0x06054b50) return i
+async function indexZipFile(fh, filePath) {
+  const stat = await fh.stat()
+  if (!stat.isFile()) throw new Error('整合包不是文件：' + filePath)
+  const directory = await readZipDirectory(fh, stat.size, { maxEntries: MAX_ENTRIES, maxBytes: 256 * 1024 ** 2 })
+  const entries = []
+  for (const item of directory.entries) {
+    const name = safeRelativeName(item.name)
+    if (!name) continue
+    const offset = item.offset + directory.shift
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('ZIP 条目偏移无效：' + item.name)
+    entries.push({ name, flags: item.flags, method: item.method, crc: item.crc32,
+      compressedSize: item.compSize, size: item.size, offset, directory: item.name.endsWith('/') })
   }
-  return -1
+  return { index: { filePath, entries, size: stat.size }, directoryOffset: directory.offset }
 }
 
 export async function readZipIndex(filePath) {
-  const stat = await fsp.stat(filePath)
-  if (!stat.isFile()) throw new Error('整合包不是文件：' + filePath)
-  if (stat.size > MAX_ARCHIVE_BYTES) throw new Error('整合包超过 4 GB，请解压后选择实例文件夹')
   const fh = await fsp.open(filePath, 'r')
   try {
-    const tailSize = Math.min(stat.size, 22 + 65535)
-    const tail = Buffer.alloc(tailSize)
-    await fh.read(tail, 0, tailSize, stat.size - tailSize)
-    const eocd = findEndOfCentralDirectory(tail)
-    if (eocd < 0) throw new Error('不是有效的 ZIP 整合包')
-    const count = tail.readUInt16LE(eocd + 10)
-    const centralSize = tail.readUInt32LE(eocd + 12)
-    const centralOffset = tail.readUInt32LE(eocd + 16)
-    if (count === 0xffff || centralSize === 0xffffffff || centralOffset === 0xffffffff) {
-      throw new Error('暂不支持 ZIP64 整合包')
-    }
-    if (count > MAX_ENTRIES || centralSize > 256 * 1024 * 1024) throw new Error('整合包目录过大')
-    const central = Buffer.alloc(centralSize)
-    await fh.read(central, 0, centralSize, centralOffset)
-    const entries = []
-    let parsedCount = 0
-    let cursor = 0
-    while (cursor + 46 <= central.length && entries.length < count) {
-      if (central.readUInt32LE(cursor) !== 0x02014b50) throw new Error('ZIP 中央目录损坏')
-      const flags = central.readUInt16LE(cursor + 8)
-      const method = central.readUInt16LE(cursor + 10)
-      const crc = central.readUInt32LE(cursor + 16)
-      const compressedSize = central.readUInt32LE(cursor + 20)
-      const size = central.readUInt32LE(cursor + 24)
-      const nameLen = central.readUInt16LE(cursor + 28)
-      const extraLen = central.readUInt16LE(cursor + 30)
-      const commentLen = central.readUInt16LE(cursor + 32)
-      const offset = central.readUInt32LE(cursor + 42)
-      const rawName = central.toString('utf8', cursor + 46, cursor + 46 + nameLen)
-      const name = safeRelativeName(rawName)
-      parsedCount++
-      if (name) entries.push({ name, flags, method, crc, compressedSize, size, offset, directory: /\/$/.test(rawName) })
-      cursor += 46 + nameLen + extraLen + commentLen
-    }
-    if (parsedCount !== count) throw new Error('ZIP 中央目录条目数量不完整')
-    return { filePath, entries, size: stat.size }
+    return (await indexZipFile(fh, filePath)).index
   } finally {
     await fh.close()
   }
 }
 
-export async function extractZip(filePath, targetDir, onProgress, signal) {
-  const index = await readZipIndex(filePath)
+async function* readZipChunks(fh, start, entry) {
+  const { name, compressedSize } = entry
+  for (let read = 0; read < compressedSize;) {
+    const length = Math.min(compressedSize - read, 64 * 1024)
+    const chunk = await readZipRange(fh, start + read, length)
+    if (chunk.length !== length) throw new Error('ZIP 条目数据不完整：' + name)
+    read += chunk.length
+    yield chunk
+  }
+}
+
+async function unpackZipEntry(fh, directoryOffset, entry, target, signal) {
+  const { name, method, size, crc, offset, compressedSize } = entry
+  if (method !== 0 && method !== 8) throw new Error(`不支持的压缩方式（${method}）：${name}`)
+  const start = await readZipEntryStart(fh, offset, compressedSize, directoryOffset)
+  if (start === null) throw new Error('ZIP 本地文件头或数据范围损坏：' + name)
+
+  let unpacked = 0
+  let checksum = 0
+  const verify = new Transform({
+    transform(chunk, _encoding, callback) {
+      unpacked += chunk.length
+      if (unpacked > size) return callback(new Error('ZIP 条目大小校验失败：' + name))
+      checksum = crc32(chunk, checksum)
+      callback(null, chunk)
+    },
+    flush(callback) {
+      if (unpacked !== size) return callback(new Error('ZIP 条目大小校验失败：' + name))
+      if (checksum !== crc) return callback(new Error('ZIP 条目 CRC 校验失败：' + name))
+      callback()
+    }
+  })
+
+  const parent = path.dirname(target)
+  await fsp.mkdir(parent, { recursive: true })
+  const partial = path.join(parent, '.mtb-unpack-' + crypto.randomUUID())
+  try {
+    const inflate = method === 8 ? [zlib.createInflateRaw()] : []
+    await pipeline(readZipChunks(fh, start, entry), ...inflate, verify, fs.createWriteStream(partial, { flags: 'wx' }), { signal })
+    signal?.throwIfAborted()
+    await fsp.rename(partial, target)
+  } catch (error) {
+    await fsp.rm(partial, { force: true }).catch(() => {})
+    throw error
+  }
+}
+
+export async function extractZip(filePath, targetDir, onProgress, signal, {
+  maxUnpackBytes = MAX_UNPACK_BYTES,
+  maxEntryBytes = MAX_ZIP_ENTRY_BYTES
+} = {}) {
+  signal?.throwIfAborted()
   const fh = await fsp.open(filePath, 'r')
   let unpacked = 0
   try {
+    const { index, directoryOffset } = await indexZipFile(fh, filePath)
     let done = 0
     const fileCount = index.entries.filter(e => !e.directory).length
     for (const entry of index.entries) {
       signal?.throwIfAborted()
       if (entry.flags & 1) throw new Error('不支持加密 ZIP，请先解压')
-      if (entry.compressedSize > 512 * 1024 ** 2 || entry.size > 512 * 1024 ** 2) throw new Error('ZIP 单文件超过 512 MB：' + entry.name)
+      if (entry.compressedSize > maxEntryBytes || entry.size > maxEntryBytes) {
+        throw new Error(`ZIP 单文件超过 ${maxEntryBytes / 1024 ** 2} MB：${entry.name}`)
+      }
+      const target = path.join(targetDir, ...entry.name.split('/'))
       if (entry.directory) {
-        await fsp.mkdir(path.join(targetDir, ...entry.name.split('/')), { recursive: true })
+        await fsp.mkdir(target, { recursive: true })
         continue
       }
-      if (entry.size > MAX_UNPACK_BYTES || unpacked + entry.size > MAX_UNPACK_BYTES) throw new Error('解压后文件超过 8 GB，拒绝处理')
-      const header = Buffer.alloc(30)
-      await fh.read(header, 0, 30, entry.offset)
-      if (header.readUInt32LE(0) !== 0x04034b50) throw new Error('ZIP 本地文件头损坏：' + entry.name)
-      const nameLen = header.readUInt16LE(26)
-      const extraLen = header.readUInt16LE(28)
-      const data = Buffer.alloc(entry.compressedSize)
-      await fh.read(data, 0, entry.compressedSize, entry.offset + 30 + nameLen + extraLen)
-      let out
-      if (entry.method === 0) out = data
-      else if (entry.method === 8) out = await inflateRaw(data, { maxOutputLength: Math.max(1, entry.size) })
-      else throw new Error(`不支持的压缩方式（${entry.method}）：${entry.name}`)
-      if (crc32(out) !== entry.crc) throw new Error('ZIP 条目 CRC 校验失败：' + entry.name)
-      if (out.length !== entry.size) throw new Error('ZIP 条目大小校验失败：' + entry.name)
-      const target = path.join(targetDir, ...entry.name.split('/'))
-      await fsp.mkdir(path.dirname(target), { recursive: true })
-      await fsp.writeFile(target, out, { signal })
-      unpacked += out.length
+      if (entry.size > maxUnpackBytes - unpacked) {
+        throw new Error(maxUnpackBytes === MAX_UNPACK_BYTES ? '解压后文件超过 8 GB，拒绝处理' : '解压后文件超过可用空间：' + entry.name)
+      }
+      await unpackZipEntry(fh, directoryOffset, entry, target, signal)
+      unpacked += entry.size
       done++
       onProgress?.(done / Math.max(1, fileCount), entry.name)
     }
+    return { index, unpacked }
   } finally {
     await fh.close()
   }
-  return { index, unpacked }
 }
 
 async function listFiles(dir, rel = '') {
@@ -783,12 +798,14 @@ export async function writeUploadedPack(buffer, name) {
 }
 
 // Stream browser uploads to disk; aborting the HTTP request removes the partial file.
-export async function receiveUploadedPack(req, name, { allowJar = false } = {}) {
+export async function receiveUploadedPack(req, name, {
+  allowJar = false,
+  maxBytes = MAX_ARCHIVE_BYTES,
+  limitMessage = '整合包超过 4 GB，请解压后使用“选择文件夹”'
+} = {}) {
   const ext = (allowJar ? /\.(mrpack|zip|jar)$/i : /\.(mrpack|zip)$/i).exec(name)?.[1]
   if (!ext) throw new Error('仅支持 ZIP 或 .mrpack')
-  return receiveUpload(req, 'client-pack.' + ext.toLowerCase(), {
-    maxBytes: MAX_ARCHIVE_BYTES, limitMessage: '整合包超过 4 GB；请解压后使用“选择文件夹”'
-  })
+  return receiveUpload(req, 'client-pack.' + ext.toLowerCase(), { maxBytes, limitMessage })
 }
 
 export { removeTempPack } from './upload.js'

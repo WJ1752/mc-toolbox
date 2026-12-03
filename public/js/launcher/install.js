@@ -22,7 +22,6 @@ const VERSION_TYPES = [['release', '正式版'], ['snapshot', '快照'], ['all',
 const LOADERS = ['vanilla', 'fabric', 'quilt', 'forge', 'neoforge']
 const JOBS_POLL_MS = 1200
 const MEM_MIN = 256
-const MAX_PACK_BYTES = 4 * 1024 ** 3
 const PACK_MODES = [['search', '搜索下载'], ['local', '本地文件']]
 const MODPACK_SOURCES = [['modrinth', 'Modrinth'], ['curseforge', 'CurseForge']]
 const MODPACK_SOURCE_LABEL = { modrinth: 'Modrinth', curseforge: 'CurseForge' }
@@ -599,7 +598,7 @@ function buildView(ctx, container, initialTab) {
     onclick: () => { if (!pack.busy) packFileInput.click() },
     onkeydown: (e) => { if ((e.key === 'Enter' || e.key === ' ') && !pack.busy) { e.preventDefault(); packFileInput.click() } }
   }, icon('upload', { size: 22 }), h('b', {}, '拖入整合包，或点击选择'),
-  h('span', { class: 'lp-hint' }, '支持 Modrinth .mrpack 与 CurseForge .zip，最大 4 GB'), packFileInput)
+  h('span', { class: 'lp-hint' }, '支持 Modrinth .mrpack 与 CurseForge .zip'), packFileInput)
   // 安装页的拖放区由自己处理，必须阻止冒泡，否则根节点的整页拖放处理器
   // 会把同一个文件再上传一次，最终创建两个安装任务。
   dropEl.addEventListener('dragenter', (e) => { e.preventDefault(); e.stopPropagation() })
@@ -799,7 +798,6 @@ function buildView(ctx, container, initialTab) {
   async function uploadPack(file) {
     setPackError('')
     if (!/\.(mrpack|zip)$/i.test(file.name || '')) return setPackError('只支持 .mrpack 或 .zip 整合包')
-    if (Number(file.size) > MAX_PACK_BYTES) return setPackError('整合包超过 4 GB，请改用「选择文件」从本机路径安装')
     if (pack.busy) return notify('已有整合包正在上传，请等待当前任务完成', 'warn')
     const packKey = [file.name, file.size, file.lastModified].join(':')
     // 先占住单飞标记，再查任务列表：两次快速拖入不会同时通过重复检查。
