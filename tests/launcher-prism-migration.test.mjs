@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { makeZip } from './helpers/zip.mjs'
 
 test('Prism / MultiMC 扫描、预估、重建和取消', async (t) => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'mc-toolbox-prism-'))
@@ -15,6 +16,8 @@ test('Prism / MultiMC 扫描、预估、重建和取消', async (t) => {
   const mc = '1.20.1'
   const loaderVersion = '0.16.14'
   const fabricId = mc + '-fabric-' + loaderVersion
+  const existingOptions = Buffer.from('onboardAccessibility:true\r\nnarrator:2\r\nlang:zh_cn')
+  const clientJar = makeZip([['version.json', JSON.stringify({ world_version: 3465 })]])
   const priorRoot = process.env.MC_TOOLBOX_LAUNCHER_ROOT
   process.env.MC_TOOLBOX_LAUNCHER_ROOT = root
   t.after(() => {
@@ -25,8 +28,8 @@ test('Prism / MultiMC 扫描、预估、重建和取消', async (t) => {
   t.mock.method(globalThis, 'fetch', async (url) => {
     if (url.includes('version_manifest')) return Response.json({ versions: [{ id: mc, url: 'https://example.invalid/mc.json' }] })
     if (url.endsWith('/mc.json')) return Response.json({ id: mc, mainClass: 'Vanilla',
-      downloads: { client: { url: 'https://example.invalid/client.jar', size: 3 } } })
-    if (url.endsWith('/client.jar')) return new Response('jar', { headers: { 'Content-Length': '3' } })
+      downloads: { client: { url: 'https://example.invalid/client.jar', size: clientJar.length } } })
+    if (url.endsWith('/client.jar')) return new Response(clientJar, { headers: { 'Content-Length': String(clientJar.length) } })
     if (url.endsWith('/' + loaderVersion + '/profile/json')) return Response.json({ mainClass: 'Fabric', libraries: [] })
     throw new Error('未预期的联网请求：' + url)
   })
@@ -63,7 +66,7 @@ test('Prism / MultiMC 扫描、预估、重建和取消', async (t) => {
   await fs.writeFile(path.join(source, 'instance.cfg'), '[General]\nname=' + fabricId + '\n')
   await fs.writeFile(path.join(game, 'saves', 'world', 'level.dat'), 'save')
   await fs.writeFile(path.join(game, 'accounts.json'), 'private')
-  await fs.writeFile(path.join(game, 'options.txt'), 'options')
+  await fs.writeFile(path.join(game, 'options.txt'), existingOptions)
 
   await t.test('列表识别两种加载方式并报告不支持的实例，预检只统计可复制内容', async () => {
     const { items } = await scan(path.dirname(instances))
@@ -73,7 +76,7 @@ test('Prism / MultiMC 扫描、预估、重建和取消', async (t) => {
     assert.match(items.find((i) => i.dir === unsupported).error, /custom.patch/)
     await assert.rejects(migrate(unsupported), /custom.patch/)
     const size = await preview(source)
-    assert.equal(size.bytes, 11)
+    assert.equal(size.bytes, existingOptions.length + 4)
     assert.equal(size.files, 2)
     assert.ok(size.freeBytes === null || size.freeBytes > size.bytes)
     await fs.mkdir(path.join(plain, 'patches'))
@@ -86,7 +89,15 @@ test('Prism / MultiMC 扫描、预估、重建和取消', async (t) => {
       const { instance, job } = await migrate(dir)
       const result = await wait(job.id)
       assert.equal(result.status, 'done', result.error)
-      if (dir !== source) continue
+      const optionsFile = path.join(instance.paths.gameDir, 'options.txt')
+      if (dir !== source) {
+        const options = await fs.readFile(optionsFile, 'utf8')
+        assert.match(options, /^version:3465$/m)
+        assert.match(options, /^onboardAccessibility:false$/m)
+        assert.match(options, /^narrator:0$/m)
+        continue
+      }
+      assert.deepEqual(await fs.readFile(optionsFile), existingOptions)
       assert.notEqual(instance.paths.gameDir, path.join(root, 'versions', fabricId))
       const dest = path.join(instance.paths.savesDir, 'world', 'level.dat')
       assert.equal(await fs.readFile(dest, 'utf8'), 'save')

@@ -1348,6 +1348,25 @@ async function installForgeLike(job, inst, loader, mc, loaderVersion, root, { so
 /* Instance installation                                               */
 /* ------------------------------------------------------------------ */
 
+async function initializeAccessibilityOptions(inst) {
+  const { versionsDir, optionsFile } = instancePaths(inst)
+  if (fs.existsSync(optionsFile)) return
+
+  const clientJar = path.join(versionsDir, inst.mc, `${inst.mc}.jar`)
+  const { 'version.json': versionJson } = await readJarEntries(clientJar, ['version.json'], { maxBytes: 64 * 1024 })
+  if (!versionJson) return
+  let dataVersion
+  try { dataVersion = JSON.parse(versionJson.toString('utf8'))?.world_version } catch { return }
+  if (!Number.isSafeInteger(dataVersion) || dataVersion <= 0) return
+
+  // 缺少 version 会让游戏按旧版本迁移选项，影响新实例的其它默认设置。
+  try {
+    await fsp.writeFile(optionsFile, `version:${dataVersion}\nonboardAccessibility:false\nnarrator:0\n`, { flag: 'wx' })
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error
+  }
+}
+
 async function installInstanceCore(job, instId, options = {}) {
   const inst = findInstance(instId)
   if (!inst) throw new Error('实例不存在')
@@ -1459,6 +1478,10 @@ export function startInstall({ name = '', mc, loader = 'vanilla', loaderVersion 
     if (prepareInstance) await prepareInstance(job, inst.paths.gameDir)
     job.signal.throwIfAborted()
     await installInstanceCore(job, inst.id, { from: 0, to: 100 })
+    job.signal.throwIfAborted()
+    const current = findInstance(inst.id)
+    if (!current) throw new Error('实例不存在')
+    await initializeAccessibilityOptions(current)
   })
   return { job: job.public(), instance: publicInstance(findInstance(inst.id)) }
 }
@@ -2049,6 +2072,8 @@ async function runPackInstall(job, options = {}) {
     await downloadContents()
   }
 
+  job.signal.throwIfAborted()
+  await initializeAccessibilityOptions(current)
   const tracking = job.packOrigin ? {
     origin: job.packOrigin, manifest: manifestMods(meta), configs: meta.overrideConfigs,
     local: await localPackFiles(paths.gameDir, job.signal)

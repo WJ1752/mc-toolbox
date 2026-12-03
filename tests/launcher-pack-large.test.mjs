@@ -79,6 +79,7 @@ test('从本机安装 ZIP64 整合包并复制高位偏移处的覆盖文件', a
     await fsp.rm(root, { recursive: true, force: true })
   })
   const mc = '1.20.1'
+  const clientJar = makeZip([['version.json', JSON.stringify({ world_version: 3465 })]])
   const name = 'ZIP64 整合包'
   const source = path.join(root, 'large.mrpack')
   const config = 'client settings\n'
@@ -93,8 +94,9 @@ test('从本机安装 ZIP64 整合包并复制高位偏移处的覆盖文件', a
   t.mock.method(globalThis, 'fetch', async raw => {
     const url = String(raw)
     if (url.endsWith('version_manifest_v2.json')) return Response.json({ versions: [{ id: mc, url: 'https://example.invalid/game.json' }] })
-    if (url.endsWith('/game.json')) return Response.json({ id: mc, mainClass: 'Vanilla', downloads: { client: { url: 'https://example.invalid/client.jar', size: 3 } } })
-    if (url.endsWith('/client.jar')) return new Response('jar', { headers: { 'Content-Length': '3' } })
+    if (url.endsWith('/game.json')) return Response.json({ id: mc, mainClass: 'Vanilla',
+      downloads: { client: { url: 'https://example.invalid/client.jar', size: clientJar.length } } })
+    if (url.endsWith('/client.jar')) return new Response(clientJar, { headers: { 'Content-Length': String(clientJar.length) } })
     throw new Error('未预期请求：' + url)
   })
   const { getJob, startPackInstall } = await import('../src/server/launcher/install.js')
@@ -109,4 +111,8 @@ test('从本机安装 ZIP64 整合包并复制高位偏移处的覆盖文件', a
   assert.equal(installed.progress, 100)
   const { gameDir } = instancePaths(findInstance(installed.instanceId))
   assert.equal(await fsp.readFile(path.join(gameDir, 'config', 'client.cfg'), 'utf8'), config)
+  const options = await fsp.readFile(path.join(gameDir, 'options.txt'), 'utf8')
+  assert.match(options, /^version:3465$/m)
+  assert.match(options, /^onboardAccessibility:false$/m)
+  assert.match(options, /^narrator:0$/m)
 })
