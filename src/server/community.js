@@ -3,6 +3,7 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
 import { httpFetch } from './http.js'
+import { launchFileContents } from './server-launch.js'
 
 const UA = 'mc-toolbox/1.0 (local toolbox)'
 const MODRINTH = 'https://api.modrinth.com/v2'
@@ -336,7 +337,26 @@ function safeName(name) {
 
 // ---------------- 下载队列 ----------------
 const jobs = new Map()
+const reservedPaths = new Set()
+const reservedServerDirs = new Set()
 let jobSeq = 1
+let runningJobs = 0
+
+const pathKey = (file) => process.platform === 'win32' ? path.resolve(file).toLowerCase() : path.resolve(file)
+const isInternalJob = (job) => job.meta?.source === 'pack-converter'
+const isFinishedJob = (job) => ['done', 'failed', 'cancelled'].includes(job.status)
+
+function releaseJobPaths(job) {
+  reservedPaths.delete(pathKey(job.path))
+  if (job.startScript) reservedServerDirs.delete(pathKey(job.dir))
+}
+
+function matchesJobScope(job, scope) {
+  if (isInternalJob(job)) return false
+  if (scope === 'community') return job.meta?.type !== 'servercore'
+  if (scope === 'servercore') return job.meta?.type === 'servercore'
+  return !scope
+}
 
 function clampProgress(value) {
   return Math.max(0, Math.min(100, Math.round(value * 100) / 100))
@@ -359,10 +379,10 @@ function jobProgress(j) {
   return clampProgress((Math.max(0, Number(j.received) || 0) / total) * 100)
 }
 
-/** 对外的任务快照：附带派生字段，不泄漏 controller / completion。 */
+/** 任务快照不含安装命令或重试参数。 */
 function publicJob(j) {
-  const { controller, completion, ...rest } = j
-  return { ...rest, progress: jobProgress(j) }
+  const { controller, completion, request, postCommand, startScript, extraFiles, mirrors, ...rest } = j
+  return { ...rest, progress: jobProgress(j), canRetry: j.status === 'failed' && !isInternalJob(j) }
 }
 
 /** 统一写终态：finishedAt 只写一次，终态不再保留速度。 */
@@ -394,20 +414,59 @@ export function getJob(id) {
 /** 启动所有能启动的排队任务（受并发数限制） */
 function pump() {
   const max = Math.max(1, Number(cfg.maxConcurrent) || 1)
-  let running = 0
-  for (const j of jobs.values()) if (['running', 'installing'].includes(j.status)) running++
-  if (running >= max) return
   for (const j of jobs.values()) {
-    if (running >= max) break
+    if (runningJobs >= max) break
     if (j.status !== 'queued') continue
-    running++
+    runningJobs++
     j.completion = runDownload(j).catch((e) => {
       // runDownload 已处理任务内错误；这里只兜底，且不能覆盖已取消的终态。
       if (j.status !== 'cancelled') markFinished(j, 'failed', e?.message || String(e))
-      pump()
     }).finally(() => {
+      runningJobs--
+      releaseJobPaths(j)
       pump()
     })
+  }
+}
+
+async function unchangedLaunchFiles(target, runtime) {
+  try {
+    const filename = path.join(target, 'server-launch.json')
+    const config = JSON.parse(await fsp.readFile(filename, 'utf8'))
+    if (!Array.isArray(config.args)) return null
+    const { files } = launchFileContents(runtime, config.args, config)
+    for (const [name, contents] of Object.entries(files)) {
+      if (await fsp.readFile(path.join(target, name), 'utf8') !== contents) return null
+    }
+    return config
+  } catch {
+    return null
+  }
+}
+
+async function reserveServerDir(target, startScript, postCommand, extraFiles) {
+  const runtime = startScript.runtime
+  const names = ['server-launch.json', 'start.bat', 'start.sh', 'start.ps1', '启动说明.txt',
+    'run.bat', 'run.sh', 'user_jvm_args.txt', 'server.properties', 'eula.txt',
+    ...(extraFiles || []).map((item) => safeName(item.filename || 'file'))]
+  const occupied = names.some((name) => fs.existsSync(path.join(target, name)))
+  const previous = occupied && runtime && !postCommand ? await unchangedLaunchFiles(target, runtime) : null
+  if ((!occupied || previous) && !reservedServerDirs.has(pathKey(target))) {
+    reservedServerDirs.add(pathKey(target))
+    return { target, javaPath: previous?.javaPath }
+  }
+
+  // 有自定义脚本、旧安装器产物或同目录的在途安装时，保留原件并分配独立子目录。
+  const name = safeName((runtime?.loader || 'server') + (runtime?.mc ? '-' + runtime.mc : ''))
+  for (let index = 0;; index++) {
+    const candidate = path.join(target, index ? name + ' (' + index + ')' : name)
+    try {
+      await fsp.mkdir(candidate)
+      reservedServerDirs.add(pathKey(candidate))
+      return { target: candidate }
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error
+    }
   }
 }
 
@@ -417,6 +476,11 @@ export async function startDownload({ url, mirrors, dir, filename, title, meta, 
   let target = baseDir
   if (!exactDir && cfg.subdirByType && meta?.type) target = path.join(baseDir, safeName(meta.type))
   await fsp.mkdir(target, { recursive: true })
+  if (startScript) {
+    const reserved = await reserveServerDir(target, startScript, postCommand, extraFiles)
+    target = reserved.target
+    if (!startScript.javaPath && reserved.javaPath) startScript = { ...startScript, javaPath: reserved.javaPath }
+  }
 
   // preserveName：服务端核心等场景保留原生文件名，不套用命名规则
   const finalName = preserveName
@@ -424,7 +488,7 @@ export async function startDownload({ url, mirrors, dir, filename, title, meta, 
     : applyNameRule(cfg.nameRule, { ...(meta || {}), filename: filename || 'download.jar' })
   let dest = path.join(target, finalName)
   let i = 1
-  while (fs.existsSync(dest) || fs.existsSync(dest + '.part')) {
+  while (reservedPaths.has(pathKey(dest)) || fs.existsSync(dest) || fs.existsSync(dest + '.part')) {
     const ext = path.extname(finalName)
     dest = path.join(target, finalName.slice(0, finalName.length - ext.length) + ` (${i++})` + ext)
   }
@@ -434,6 +498,10 @@ export async function startDownload({ url, mirrors, dir, filename, title, meta, 
   const resolvedPost = Array.isArray(postCommand)
     ? postCommand.map((a) => String(a).replaceAll('{jar}', path.basename(dest)).replaceAll('{dir}', target))
     : null
+  const request = structuredClone({
+    url, mirrors, dir: target, filename: finalName, title, meta,
+    postCommand, startScript, extraFiles, preserveName: true, exactDir: true
+  })
   const job = {
     id,
     title: title || finalName,
@@ -461,44 +529,124 @@ export async function startDownload({ url, mirrors, dir, filename, title, meta, 
     postCommand: resolvedPost,
     startScript: startScript || null,
     extraFiles: (Array.isArray(extraFiles) ? extraFiles : []).map((f) => ({ url: f.url, filename: safeName(f.filename || 'file') })),
+    request,
     controller: new AbortController()
   }
+  reservedPaths.add(pathKey(dest))
   jobs.set(id, job)
   pump()
   return publicJob(job)
 }
 
-async function probe(url, signal) {
-  // 用 GET + Range: bytes=0-0 探测，比 HEAD 更可靠（规避某些 CDN 对 HEAD 的 307 重定向问题）
-  try {
-    const res = await httpFetch(url, {
-      method: 'GET',
-      headers: { 'User-Agent': UA, Range: 'bytes=0-0' },
-      signal,
-      redirect: 'follow'
-    })
-    const cr = res.headers.get('content-range') || ''
-    if (res.status === 206 && cr) {
-      const m = /\/(\d+)$/.exec(cr)
-      if (m) {
-        await res.body?.cancel?.().catch(() => {})
-        return { len: Number(m[1]), ranges: true, ok: true }
-      }
-    }
-    if (res.ok) {
-      const len = Number(res.headers.get('content-length')) || 0
-      const ranges = (res.headers.get('accept-ranges') || '').toLowerCase() === 'bytes'
-      await res.body?.cancel?.().catch(() => {})
-      return { len, ranges, ok: true }
-    }
-    await res.body?.cancel?.().catch(() => {})
-  } catch {
-    /* 忽略，走单线程 */
-  }
-  return { len: 0, ranges: false, ok: false }
+export async function retryJob(id) {
+  const job = jobs.get(id)
+  if (!job || job.status !== 'failed' || isInternalJob(job)) throw new Error('此任务无法从下载记录重试')
+  return startDownload(job.request)
 }
 
-/** 下载单个文件到目标路径（支持分段 + 限速），进度累加到 job.received / job.total */
+const DOWNLOAD_HEADERS = { 'User-Agent': UA, 'Accept-Encoding': 'identity' }
+
+function responseLength(response) {
+  const encoding = response.headers.get('content-encoding')
+  return !encoding || encoding === 'identity' ? Number(response.headers.get('content-length')) || 0 : 0
+}
+
+async function probe(url, signal) {
+  // 部分 CDN 的 HEAD 会重定向，用第一个字节确认大小和范围支持。
+  try {
+    const res = await httpFetch(url, {
+      headers: { ...DOWNLOAD_HEADERS, Range: 'bytes=0-0' },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+      redirect: 'follow'
+    })
+    const range = /^bytes 0-0\/(\d+)$/i.exec(res.headers.get('content-range') || '')
+    const ranges = (res.status === 206 && !!range)
+      || (res.status === 200 && res.headers.get('accept-ranges')?.toLowerCase() === 'bytes')
+    const len = range ? Number(range[1]) : res.status === 200 ? responseLength(res) : 0
+    await res.body?.cancel?.().catch(() => {})
+    return { len, ranges }
+  } catch {
+    signal.throwIfAborted()
+    return { len: 0, ranges: false }
+  }
+}
+
+class RangeUnsupported extends Error {}
+
+async function writeDownload(response, handle, job, signal, { start = 0, length = 0 } = {}) {
+  let received = 0
+  for await (const chunk of response.body || []) {
+    signal.throwIfAborted()
+    if (length && received + chunk.length > length) throw new Error('响应数据超过声明的文件大小')
+    await limiter.take(chunk.length)
+    signal.throwIfAborted()
+    let written = 0
+    while (written < chunk.length) {
+      const result = await handle.write(chunk, written, chunk.length - written, start + received + written)
+      if (!result.bytesWritten) throw new Error('写入下载文件失败')
+      written += result.bytesWritten
+    }
+    received += written
+    job.received += written
+    job.updatedAt = Date.now()
+  }
+  if (length && received !== length) throw new Error(`下载不完整（${received} / ${length} 字节）`)
+}
+
+async function downloadRanges(url, tmp, job, signal, len, threads) {
+  const handle = await fsp.open(tmp, 'w')
+  const controller = new AbortController()
+  const combined = AbortSignal.any([signal, controller.signal])
+  try {
+    const width = Math.ceil(len / threads)
+    const starts = Array.from({ length: threads }, (_, index) => index * width).filter((start) => start < len)
+    const settled = await Promise.allSettled(starts.map(async (start) => {
+      const end = Math.min(len, start + width) - 1
+      try {
+        const res = await httpFetch(url, {
+          headers: { ...DOWNLOAD_HEADERS, Range: `bytes=${start}-${end}` },
+          signal: combined,
+          redirect: 'follow'
+        })
+        if (!res.ok) {
+          await res.body?.cancel?.().catch(() => {})
+          throw new Error(`分段下载失败 HTTP ${res.status}`)
+        }
+        if (res.status !== 206 || res.headers.get('content-range')?.toLowerCase() !== `bytes ${start}-${end}/${len}`) {
+          await res.body?.cancel?.().catch(() => {})
+          throw new RangeUnsupported('服务器返回的范围与请求不一致')
+        }
+        await writeDownload(res, handle, job, combined, { start, length: end - start + 1 })
+      } catch (error) {
+        controller.abort(error)
+        throw error
+      }
+    }))
+    const failed = settled.find((item) => item.status === 'rejected')
+    if (failed) throw controller.signal.reason || failed.reason
+  } finally {
+    await handle.close()
+  }
+}
+
+async function downloadSingle(url, tmp, job, signal, expectedLength) {
+  const res = await httpFetch(url, { headers: DOWNLOAD_HEADERS, signal, redirect: 'follow' })
+  if (!res.ok || res.status === 206) {
+    await res.body?.cancel?.().catch(() => {})
+    throw new Error(`下载失败 HTTP ${res.status}`)
+  }
+  const length = responseLength(res) || expectedLength
+  job.threads = 1
+  job.total += length
+  const handle = await fsp.open(tmp, 'w')
+  try {
+    await writeDownload(res, handle, job, signal, { length })
+  } finally {
+    await handle.close()
+  }
+}
+
+/** 每个文件的所有分片完整通过校验后才发布。 */
 async function downloadToFile(url, dest, job, signal) {
   const { len, ranges } = await probe(url, signal)
   const threads = Math.max(1, Math.min(8, Number(cfg.threads) || 1))
@@ -506,83 +654,25 @@ async function downloadToFile(url, dest, job, signal) {
   const tmp = dest + '.part'
   try {
     if (canSplit) {
+      const bytesBefore = { received: job.received, total: job.total }
       job.threads = threads
       job.total += len
-      const fh = await fsp.open(tmp, 'w')
-      // 任一分片失败时必须立刻中止其他分片，并等它们全部退出后再回滚字节；
-      // 否则残留的 reader 会在 runDownload 回滚之后继续累加 received。
-      const partController = new AbortController()
-      const combined = signal ? AbortSignal.any([signal, partController.signal]) : partController.signal
       try {
-        const chunk = Math.ceil(len / threads)
-        const parts = []
-        for (let i = 0; i < threads; i++) {
-          const start = i * chunk
-          const end = i === threads - 1 ? len - 1 : Math.min(len - 1, start + chunk - 1)
-          if (start > end) continue
-          parts.push({ start, end })
-        }
-        const settled = await Promise.allSettled(parts.map(async ({ start, end }) => {
-          try {
-            const res = await httpFetch(url, { headers: { 'User-Agent': UA, Range: `bytes=${start}-${end}` }, signal: combined, redirect: 'follow' })
-            if (!res.ok && res.status !== 206) throw new Error(`分段下载失败 HTTP ${res.status}`)
-            const reader = res.body.getReader()
-            let pos = start
-            for (;;) {
-              const { done, value } = await reader.read()
-              if (done) break
-              if (combined.aborted) throw combined.reason || new Error('已取消')
-              await limiter.take(value.length)
-              await fh.write(value, 0, value.length, pos)
-              pos += value.length
-              job.received += value.length
-              job.updatedAt = Date.now()
-            }
-          } catch (e) {
-            partController.abort(e)
-            throw e
-          }
-        }))
-        const failed = settled.find((item) => item.status === 'rejected')
-        if (failed) throw failed.reason
-      } finally {
-        await fh.close()
+        await downloadRanges(url, tmp, job, signal, len, threads)
+      } catch (error) {
+        if (!(error instanceof RangeUnsupported) || signal.aborted) throw error
+        job.received = bytesBefore.received
+        job.total = bytesBefore.total
+        await downloadSingle(url, tmp, job, signal, len)
       }
     } else {
-      job.threads = 1
-      const res = await httpFetch(url, { headers: { 'User-Agent': UA }, signal, redirect: 'follow' })
-      if (!res.ok) throw new Error(`下载失败 HTTP ${res.status}`)
-      const size = Number(res.headers.get('content-length')) || len || 0
-      job.total += size
-      const fh = await fsp.open(tmp, 'w')
-      try {
-        if (res.body && typeof res.body.getReader === 'function') {
-          const reader = res.body.getReader()
-          let pos = 0
-          for (;;) {
-            const { done, value } = await reader.read()
-            if (done) break
-            await limiter.take(value.length)
-            await fh.write(value, 0, value.length, pos)
-            pos += value.length
-            job.received += value.length
-            job.updatedAt = Date.now()
-          }
-        } else {
-          const buf = Buffer.from(await res.arrayBuffer())
-          await limiter.take(buf.length)
-          await fh.write(buf)
-          job.received += buf.length
-          job.updatedAt = Date.now()
-        }
-      } finally {
-        await fh.close()
-      }
+      await downloadSingle(url, tmp, job, signal, len)
     }
+    signal.throwIfAborted()
     await fsp.rename(tmp, dest)
-  } catch (e) {
+  } catch (error) {
     await fsp.unlink(tmp).catch(() => {})
-    throw e
+    throw error
   }
 }
 
@@ -606,7 +696,7 @@ async function runDownload(job) {
     }
     const now = Date.now()
     const dt = Math.max(0.2, (now - lastAt) / 1000)
-    job.speed = (job.received - lastBytes) / dt
+    job.speed = Math.max(0, (job.received - lastBytes) / dt)
     lastBytes = job.received
     lastAt = now
   }, 700)
@@ -649,13 +739,17 @@ async function runDownload(job) {
       await fsp.unlink(job.path).catch(() => {})
       return
     }
-    if (job.postCommand) {
-      await runPostCommand(job)
-    } else {
-      markFinished(job, 'done')
+    if (job.postCommand) await runPostCommand(job)
+    signal.throwIfAborted()
+    if (job.startScript) {
+      job.status = 'installing'
+      job.installProgress = null
+      job.installLog = '正在生成启动脚本…'
+      await writeStartScripts(job)
+      signal.throwIfAborted()
+      job.installProgress = 100
     }
-    // 无论是否有安装步骤，成功后统一生成启动脚本（Paper/Vanilla 直接 jar 也要）
-    if (job.status === 'done' && job.startScript) await writeStartScripts(job)
+    markFinished(job, 'done')
   } catch (e) {
     if (job.status === 'cancelled') return
     markFinished(job, 'failed', e.message)
@@ -692,54 +786,53 @@ function parseInstallerLine(job, raw) {
 }
 
 async function runPostCommand(job) {
-  if (job.controller.signal.aborted) return
+  const signal = job.controller.signal
+  signal.throwIfAborted()
   job.status = 'installing'
   job.installProgress = null
   job.installLog = ''
-  try {
-    const { spawn } = await import('node:child_process')
-    const cmd = job.postCommand
-    await new Promise((resolve, reject) => {
-      const child = spawn(cmd[0], cmd.slice(1), {
-        cwd: job.dir,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe']
-      })
-      const stop = () => child.kill('SIGKILL')
-      job.controller.signal.addEventListener('abort', stop, { once: true })
-      if (job.controller.signal.aborted) stop()
-      let tail = ''
-      let lineBuf = ''
-      const feed = (s) => {
-        tail += s
-        if (tail.length > 4000) tail = tail.slice(-4000)
-        // 安装器常用 \r 刷新同一行，按 \r / \n 拆分逐段解析
-        lineBuf += s
-        let i
-        while ((i = nextBreak(lineBuf)) >= 0) {
-          parseInstallerLine(job, lineBuf.slice(0, i))
-          lineBuf = lineBuf.slice(i + 1)
-        }
-      }
-      child.stdout?.on('data', (d) => feed(d.toString()))
-      child.stderr?.on('data', (d) => feed(d.toString()))
-      child.on('error', (e) => reject(new Error(e.code === 'ENOENT' ? '未找到 Java，请先安装 Java 并加入系统 PATH' : e.message)))
-      child.on('close', (code) => {
-        job.controller.signal.removeEventListener('abort', stop)
-        if (lineBuf.trim()) parseInstallerLine(job, lineBuf)
-        if (code === 0) resolve()
-        else reject(new Error('安装器退出码 ' + code + (tail ? '：' + tail.slice(-260) : '')))
-      })
+  const { spawn } = await import('node:child_process')
+  const { forceKillProcess } = await import('./launcher/running-processes.js')
+  signal.throwIfAborted()
+  const cmd = job.postCommand
+  await new Promise((resolve, reject) => {
+    const child = spawn(cmd[0], cmd.slice(1), {
+      cwd: job.dir,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe']
     })
-    if (job.controller.signal.aborted) return
-    job.installProgress = 100
-    markFinished(job, 'done')
-  } catch (e) {
-    if (job.controller.signal.aborted) return
-    // 失败时保留最后一次解析到的安装百分比（没有则为 null），并写 finishedAt。
-    if (job.installProgress === undefined) job.installProgress = null
-    markFinished(job, 'failed', e.message)
-  }
+    const stop = async () => {
+      const result = await forceKillProcess(child.pid)
+      if (!result.ok && child.exitCode === null) child.kill('SIGKILL')
+    }
+    signal.addEventListener('abort', stop, { once: true })
+    if (signal.aborted) stop()
+    let tail = ''
+    let lineBuf = ''
+    const feed = (chunk) => {
+      tail = (tail + chunk).slice(-4000)
+      lineBuf += chunk
+      let index
+      while ((index = nextBreak(lineBuf)) >= 0) {
+        parseInstallerLine(job, lineBuf.slice(0, index))
+        lineBuf = lineBuf.slice(index + 1)
+      }
+    }
+    child.stdout?.on('data', (data) => feed(data.toString()))
+    child.stderr?.on('data', (data) => feed(data.toString()))
+    child.once('error', (error) => {
+      signal.removeEventListener('abort', stop)
+      reject(new Error(error.code === 'ENOENT' ? '未找到 Java，请先安装 Java 并加入系统 PATH' : error.message))
+    })
+    child.once('close', (code) => {
+      signal.removeEventListener('abort', stop)
+      if (lineBuf.trim()) parseInstallerLine(job, lineBuf)
+      if (code === 0) resolve()
+      else reject(new Error('安装器退出码 ' + code + (tail ? '：' + tail.slice(-260) : '')))
+    })
+  })
+  signal.throwIfAborted()
+  job.installProgress = 100
 }
 
 /** 安装完成后生成启动脚本（start.bat / start.sh） */
@@ -747,7 +840,8 @@ async function writeStartScripts(job) {
   const sc = job.startScript
   if (sc.runtime) {
     const { writeServerScripts } = await import('./pack-converter.js')
-    await writeServerScripts(job.dir, sc.runtime, sc.info, { memory: sc.mem, minMemory: '1G', javaPath: sc.javaPath })
+    const info = job.postCommand ? sc.info : { ...sc.info, launchJar: path.basename(job.path) }
+    await writeServerScripts(job.dir, sc.runtime, info, { memory: sc.mem, minMemory: '1G', javaPath: sc.javaPath })
     return
   }
   if (!sc?.jar) return
@@ -763,14 +857,14 @@ async function writeStartScripts(job) {
     }
     job.installLog = '已生成启动脚本 start.bat / start.sh'
   } catch (e) {
-    job.installLog = `启动脚本生成失败：${e.message}`
+    throw new Error(`启动脚本生成失败：${e.message}`, { cause: e })
   }
 }
 
 export function cancelJob(id) {
   const job = jobs.get(id)
-  if (!job) return false
-  if (job.status === 'done' || job.status === 'failed') return false
+  if (!job || isFinishedJob(job)) return false
+  if (job.status === 'queued') releaseJobPaths(job)
   // 取消是终态：立即写 finishedAt 并清零速度，界面不再显示「已进行」。
   markFinished(job, 'cancelled')
   job.controller.abort()
@@ -785,12 +879,9 @@ export async function cancelJobAndWait(id) {
 }
 
 export function clearJobs(scope) {
-  const isServercore = (j) => !!(j.meta && j.meta.type === 'servercore')
   for (const j of Array.from(jobs.values())) {
-    // scope='community'：只清社区资源下载的任务，服务端核心下载的留给自己的磁贴
-    if (scope === 'community' && isServercore(j)) continue
-    if (scope === 'servercore' && !isServercore(j)) continue
-    if (['running', 'queued', 'installing'].includes(j.status)) cancelJob(j.id)
+    if (!matchesJobScope(j, scope)) continue
+    if (!isFinishedJob(j)) cancelJob(j.id)
     jobs.delete(j.id)
   }
   pump()
@@ -798,12 +889,17 @@ export function clearJobs(scope) {
 }
 
 /** Remove only finished jobs; active downloads keep running. */
-export function clearFinishedJobs() {
+export function clearFinishedJobs(scope) {
   let removed = 0
   for (const [id, job] of jobs) {
-    if (['running', 'queued', 'installing'].includes(job.status)) continue
+    if (!isFinishedJob(job) || !matchesJobScope(job, scope)) continue
     jobs.delete(id)
     removed++
   }
   return removed
+}
+
+export function forgetInternalJob(id) {
+  const job = jobs.get(id)
+  return !!job && isInternalJob(job) && isFinishedJob(job) && jobs.delete(id)
 }

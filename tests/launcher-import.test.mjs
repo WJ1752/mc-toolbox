@@ -15,12 +15,25 @@ import {
   detectLoader,
   inferRuntime
 } from '../src/server/launcher/version-detect.js'
-import { scanRoot, scanExisting, importExisting } from '../src/server/launcher/import.js'
+import { scanRoot, scanExisting, importExisting, buildImportedInstance } from '../src/server/launcher/import.js'
 import { listMinecraftVersionIds, validateGameVersion } from '../src/server/mc-versions.js'
 
 let tmpBase = ''
 // 记录 createInstance 的输入，避免测试写真实 launcher.json（并行测试会互相覆盖）。
 const recordInstance = (payload) => ({ ...payload, id: 'test-instance' })
+
+test('版本级设置可识别隔离目录，共享目录存在时可手动选择', async () => {
+  const root = path.join(tmpBase, 'external-options')
+  const version = await writeVersion(root, '1.20.1')
+  await fsp.mkdir(path.join(version, 'resourcepacks'))
+  await fsp.writeFile(path.join(version, 'options.txt'), 'lang:zh_cn')
+  await fsp.writeFile(path.join(root, 'options.txt'), 'lang:en_us')
+  const [item] = await scanRoot(root)
+  assert.equal(item.gameDir, version)
+  assert.deepEqual(item.gameDirOptions, [version, root])
+  assert.equal(buildImportedInstance(item, { gameDir: root }).gameDir, root)
+  assert.throws(() => buildImportedInstance(item, { gameDir: tmpBase }), { code: 'INVALID_GAME_DIR' })
+})
 
 test.before(async () => {
   tmpBase = await fsp.mkdtemp(path.join(os.tmpdir(), 'mc-toolbox-import-'))

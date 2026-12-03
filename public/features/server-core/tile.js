@@ -1,5 +1,5 @@
 import { h, clear } from '/js/core/dom.js'
-import { jobProgress, jobMetaText, jobStatusLabel } from '/js/core/jobs.js'
+import { isActiveJob, jobProgress, jobMetaText, jobStatusLabel } from '/js/core/jobs.js'
 import { api } from '/js/core/api.js'
 import { toast } from '/js/core/toast.js'
 import { pickDir } from '/js/core/dirpicker.js'
@@ -157,13 +157,31 @@ function createServerCore(ctx, { expanded }) {
     onClick: () => refreshJobs()
   })
 
+  const runtimeValue = () => ({ mc: state.mc, loader: state.loader, loaderVersion: state.loaderVersion })
+  let javaSelection = 0
   const javaBtn = javaDownloadButton({
-    getRuntime: () => ({ mc: state.mc, loader: state.loader, loaderVersion: state.loaderVersion }),
+    getRuntime: runtimeValue,
     isLocked: () => state.busy,
-    onReady: (path) => {
-      state.javaPath = path || ''
-      setNote('Java 已就绪', 'ok')
-      noteEl.title = path || ''
+    onReady: async (path) => {
+      const serial = ++javaSelection
+      const runtime = runtimeValue()
+      const stillSelected = () => !disposed && serial === javaSelection
+        && runtime.mc === state.mc && runtime.loader === state.loader && runtime.loaderVersion === state.loaderVersion
+      if (!runtime.mc) {
+        setNote('请选择 Minecraft 版本后再使用此 Java', 'warn')
+        return
+      }
+      try {
+        const java = await api.post('/api/mods/java', { runtime, javaPath: path })
+        if (!stillSelected()) return
+        state.javaPath = java.path
+        setNote('Java 已就绪', 'ok')
+        noteEl.title = java.path
+      } catch (error) {
+        if (!stillSelected()) return
+        state.javaPath = ''
+        setNote(error.message, 'warn')
+      }
     }
   })
 
@@ -219,6 +237,7 @@ function createServerCore(ctx, { expanded }) {
 
   mcSel.addEventListener('change', async () => {
     state.mc = mcSel.value
+    state.javaPath = ''
     state.loaderVersion = ''
     updateSummary()
     updateStepState()
@@ -227,6 +246,8 @@ function createServerCore(ctx, { expanded }) {
 
   lvSel.addEventListener('change', () => {
     state.loaderVersion = lvSel.value
+    state.javaPath = ''
+    setNote('')
     updateSummary()
     updateStepState()
   })
@@ -514,13 +535,26 @@ function createServerCore(ctx, { expanded }) {
       : null
 
     const actions = h('div', { class: 'j-actions', style: { minWidth: '38px', justifyContent: 'flex-end' } })
-    if (job.status === 'running' || job.status === 'queued') {
+    if (isActiveJob(job) && job.meta?.source !== 'pack-converter') {
       actions.appendChild(btn('取消', {
         size: 'xs',
         variant: 'danger',
         title: '取消此下载任务',
         onClick: () => cancelJob(job.id)
       }))
+    } else if (job.canRetry) {
+      const retry = btn('重试', { size: 'xs', onClick: async () => {
+        retry.disabled = true
+        try {
+          await api.post('/api/community/jobs/retry', { id: job.id })
+          await refreshJobs()
+        } catch (error) {
+          if (!disposed) toast('重试失败：' + error.message, 'err')
+        } finally {
+          retry.disabled = false
+        }
+      } })
+      actions.appendChild(retry)
     }
 
     return h('div', { class: 'job' },

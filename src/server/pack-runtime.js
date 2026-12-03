@@ -1,7 +1,8 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { isMinecraftVersion } from '../../public/js/core/mc-version.js'
+import { loaderFromCurseForge } from './pack-manifest.js'
 
-const mcPattern = /^1\.\d+(?:\.\d+)?$/
 const loaders = { 'fabric-loader': 'fabric', 'quilt-loader': 'quilt', forge: 'forge', neoforge: 'neoforge' }
 const ignored = new Set(['mods', 'assets', 'saves', 'logs', 'config', 'resourcepacks', '.git', 'node_modules', 'libraries', 'runtime', 'addons', 'resources', 'oresources', 'structures', 'scripts'])
 
@@ -43,11 +44,11 @@ export async function detectPackRuntime(root, { signal } = {}) {
 export function detectRuntimeRecords(records) {
   const candidates = []
   const add = (value, file, priority) => {
-    if (!mcPattern.test(value.mc || '') || !value.loaderVersion) return
+    if (!isMinecraftVersion(value.mc) || (!value.loaderVersion && value.loader !== 'vanilla')) return
     candidates.push({ ...value, source: file, priority })
   }
   const forge = (value, file, priority) => {
-    const m = /(?:^|[^a-z])forge[-:](1\.\d+(?:\.\d+)?)-(\d+(?:\.\d+){2,}(?:-1\.\d+(?:\.\d+)?)?)(?=$|[^\d])/i.exec(value)
+    const m = /(?:^|[^a-z])forge[-:]((?:1|\d{2})\.\d+(?:\.\d+)?)-(\d+(?:\.\d+){2,}(?:-1\.\d+(?:\.\d+)?)?)(?=$|[^\d])/i.exec(value)
     if (m) add({ mc: m[1], loader: 'forge', loaderVersion: m[2] }, file, priority)
   }
   for (const { name: file, text = '' } of records) {
@@ -66,12 +67,16 @@ export function detectRuntimeRecords(records) {
       if (version) add({ mc: game, loader, loaderVersion: version }, file, 100)
     }
     if (d.minecraft?.version && Array.isArray(d.minecraft.modLoaders)) {
-      const l = d.minecraft.modLoaders.find(x => x?.primary) || d.minecraft.modLoaders[0]
-      const m = /^(forge|neoforge|fabric(?:-loader)?|quilt(?:-loader)?)-(.+)$/.exec(l?.id || '')
-      if (m) add({ mc: d.minecraft.version, loader: m[1].replace('-loader', ''), loaderVersion: m[2] }, file, 100)
+      const runtime = loaderFromCurseForge(d)
+      if (runtime.loader !== 'vanilla' || (d.manifestType === 'mc-toolbox' && d.minecraft.modLoaders.length === 0)) {
+        add(runtime, file, 100)
+      }
     }
     for (const [id, loader] of Object.entries(loaders)) {
       if (d.dependencies?.[id]) add({ mc: d.dependencies.minecraft, loader, loaderVersion: d.dependencies[id] }, file, 100)
+    }
+    if (d.game === 'minecraft' && d.dependencies?.minecraft && Object.keys(d.dependencies).every(id => id === 'minecraft')) {
+      add({ mc: d.dependencies.minecraft, loader: 'vanilla', loaderVersion: '' }, file, 100)
     }
     const components = Array.isArray(d.components) ? d.components : []
     const mc = components.find(x => x?.uid === 'net.minecraft')?.version

@@ -8,7 +8,7 @@ import { scanFeatures, removeFeature } from './features.js'
 import { pingServer } from './mc-ping.js'
 import * as monitor from './monitor.js'
 import { scanModsDir, listDir, moveModsToBackup, deleteMods, disableMods, enableMods, defaultBackupDir, guessModsDirs } from './mods.js'
-import { startConvertJob, getConvertJob, cancelConvertJob, receiveUploadedPack, removeTempPack } from './pack-converter.js'
+import { startConvertJob, getConvertJob, cancelConvertJob, receiveUploadedPack, removeTempPack, protectModDependencies } from './pack-converter.js'
 import { inspectPack, inspectMetadata } from './pack-preview.js'
 import * as serverManager from './server-manager.js'
 import { resolveServerJava, inspectServer } from './server-inspection.js'
@@ -245,6 +245,9 @@ on('POST', '/api/mods/scan', async (req) => {
   })
   return { dir, items }
 })
+const applyingMods = new Set()
+const modPathKey = (file) => process.platform === 'win32' ? file.toLowerCase() : file
+
 on('POST', '/api/mods/apply', async (req) => {
   const body = await readBody(req)
   const s = deepMerge(DEFAULT_SETTINGS, store.get('settings', DEFAULT_SETTINGS))
@@ -259,26 +262,34 @@ on('POST', '/api/mods/apply', async (req) => {
   } catch (e) {
     return { error: e.message }
   }
-  if (body.mode === 'delete') {
-    const r = await deleteMods(safeFiles)
-    return { mode: 'delete', ...r }
+  const key = modPathKey(await fsp.realpath(scanRoot))
+  if (applyingMods.has(key)) return { error: '此目录正在处理模组，请稍后重试' }
+  applyingMods.add(key)
+  try {
+    if (body.mode === 'enable') return { mode: 'enable', ...await enableMods(safeFiles) }
+
+    const items = await scanModsDir(scanRoot, { recursive: s.client2server.scanSubdir, includeDisabled: true })
+    const selected = new Set(safeFiles.map(modPathKey))
+    const candidates = new Set(items.filter(item => selected.has(modPathKey(item.path))).map(item => item.path))
+    const { protectedBy } = protectModDependencies(items, candidates)
+    const blocked = [...protectedBy].map(([file, dependents]) => ({ file, requiredBy: [...dependents] }))
+    const protectedPaths = new Set(blocked.map(({ file }) => modPathKey(file)))
+    const eligible = safeFiles.filter(file => !protectedPaths.has(modPathKey(file)))
+
+    if (body.mode === 'delete') return { mode: 'delete', blocked, ...await deleteMods(eligible) }
+    if (body.mode === 'disable') return { mode: 'disable', blocked, ...await disableMods(eligible) }
+
+    // 备份目录只接受扫描目录内部的路径，避免把文件搬到任意位置。
+    let backupDir = s.client2server.backupDir || defaultBackupDir(scanRoot)
+    if (body.backupDir) {
+      const candidate = path.resolve(String(body.backupDir))
+      if (isInsideDir(scanRoot, candidate)) backupDir = candidate
+    }
+    const result = eligible.length ? await moveModsToBackup(eligible, backupDir) : { done: [], failed: [] }
+    return { mode: 'backup', backupDir, blocked, ...result }
+  } finally {
+    applyingMods.delete(key)
   }
-  if (body.mode === 'disable') {
-    const r = await disableMods(safeFiles)
-    return { mode: 'disable', ...r }
-  }
-  if (body.mode === 'enable') {
-    const r = await enableMods(safeFiles)
-    return { mode: 'enable', ...r }
-  }
-  // 备份目录只接受扫描目录内部的路径，避免把文件搬到任意位置。
-  let backupDir = s.client2server.backupDir || defaultBackupDir(scanRoot)
-  if (body.backupDir) {
-    const candidate = path.resolve(String(body.backupDir))
-    if (isInsideDir(scanRoot, candidate)) backupDir = candidate
-  }
-  const r = await moveModsToBackup(safeFiles, backupDir)
-  return { mode: 'backup', backupDir, ...r }
 })
 
 /** child 是否位于 parent 目录内部。 */
@@ -511,11 +522,19 @@ on('POST', '/api/community/jobs/cancel', async (req) => {
   const body = await readBody(req)
   return { ok: community.cancelJob(body.id) }
 })
+on('POST', '/api/community/jobs/retry', async (req) => {
+  const { id } = await readBody(req)
+  return community.retryJob(id)
+})
 on('DELETE', '/api/community/jobs', async (_req, _p, q) => {
   const scope = String((q && q.scope) || '')
   return { ok: community.clearJobs(scope || undefined) }
 })
-on('POST', '/api/community/jobs/clear-finished', async () => ({ ok: true, removed: community.clearFinishedJobs() }))
+on('POST', '/api/community/jobs/clear-finished', async (req) => {
+  const { scope } = await readBody(req)
+  if (scope !== undefined && scope !== 'community') return { error: '不支持的任务范围' }
+  return { ok: true, removed: community.clearFinishedJobs(scope) }
+})
 
 // ---------------- 服务端核心下载 ----------------
 on('GET', '/api/servercore/loaders', async () => ({ items: servercore.LOADERS }))

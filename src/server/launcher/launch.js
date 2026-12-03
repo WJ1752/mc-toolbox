@@ -3,7 +3,7 @@
 // 对外行为：
 //   - startInstance 立即返回 session snapshot（准备期间 status='starting'），
 //     真正的准备 / 拉起进程在后台进行，前端通过 launchStatus().launch 看阶段进度。
-//   - prepareLaunch 仍返回完整启动计划供预览（不 spawn）。
+//   - prepareLaunch 用现有实例和 Java 生成只读预览；认证、下载和建目录归实际启动。
 //   - 所有失败都转换成 createLaunchError 的中文结构化错误（code/detail/missing/paths/actions）。
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
@@ -53,6 +53,8 @@ import {
 } from './launch-phases.js'
 import {
   runningGameTracker,
+  gameDirKey,
+  sameGameProcess,
   requestProcessClose,
   forceKillProcess,
   isProcessAlive
@@ -60,11 +62,11 @@ import {
 
 const sessions = new Map()
 const launchStates = new Map()
-const startingInstances = new Set()
+const startingInstances = new Map()
 export function isInstanceStarting(id) {
   return startingInstances.has(id)
 }
-// 由系统进程表接管的外部游戏：instanceId -> { pid, timer, startedAt }
+// 由系统进程表接管的外部游戏：instanceId -> { process, timer, startedAt }
 const externalStopping = new Map()
 // 外部进程没有 stdout 管道，实时日志从游戏自己的 latest.log 增量读取。
 const externalLogs = new Map()
@@ -76,6 +78,25 @@ const PHASE_ORDER = LAUNCH_PHASES.map((item) => item.id)
 
 function isActiveStatus(status) {
   return status === 'starting' || status === 'running' || status === 'stopping'
+}
+
+async function directoryKey(gameDir) {
+  return gameDirKey(await fsp.realpath(gameDir).catch(() => gameDir))
+}
+
+async function runningInDirectory(key) {
+  for (const session of sessions.values()) {
+    if (isActiveStatus(session.status) && (session.directoryKey || await directoryKey(session.paths.gameDir)) === key) return session
+  }
+  for (const process of runningGameTracker.list()) {
+    if (await directoryKey(process.gameDir) === key) return process
+  }
+  return null
+}
+
+export async function instanceDirectoryBusy(inst) {
+  const key = await directoryKey(instancePaths(inst).gameDir)
+  return startingInstances.has(inst.id) || [...startingInstances.values()].includes(key) || !!(await runningInDirectory(key))
 }
 
 function nowStamp(date = new Date()) {
@@ -108,6 +129,7 @@ function sessionSnapshot(session) {
     crash: session.crash || null,
     seq: session.lines.length ? session.lines[session.lines.length - 1].seq : 0,
     stopping: session.stopping === true,
+    ready: session.windowReady && (session.nativeWindowSeen || session.clientReady),
     detected: false,
     external: false,
     source: 'launcher'
@@ -136,7 +158,8 @@ function instanceCandidates() {
 
 function detectedSession(proc) {
   const now = Date.now()
-  const stop = externalStopping.get(proc.instanceId)
+  const candidate = externalStopping.get(proc.instanceId)
+  const stop = sameGameProcess(candidate?.process, proc) ? candidate : null
   const paths = proc.instance?.paths || {}
   const gameDir = paths.gameDir || proc.gameDir || ''
   const logFile = paths.gameLogFile || (gameDir ? path.join(gameDir, 'logs', 'latest.log') : '')
@@ -173,7 +196,7 @@ function detectedSession(proc) {
 export async function refreshRunningGames({ force = false } = {}) {
   const result = await runningGameTracker.refresh({ instances: instanceCandidates(), force })
   for (const [id, entry] of [...externalStopping]) {
-    if (!runningGameTracker.get(id)) {
+    if (!result.error && !sameGameProcess(entry.process, runningGameTracker.get(id))) {
       clearTimeout(entry.timer)
       externalStopping.delete(id)
     }
@@ -199,6 +222,7 @@ function pushLine(session, line, kind = '') {
   const text = String(line ?? '')
   if (kind === 'out' && !session.exited && !session.clientReady && looksLikeClientReady(text)) {
     session.clientReady = true
+    session.stopWindowWatch?.()
     confirmSuccessfulLaunch(session)
   }
   const entry = { seq, t: clock(), text, kind }
@@ -514,7 +538,7 @@ export function classifyMissingFiles({
 /* Preparation stages                                                  */
 /* ------------------------------------------------------------------ */
 
-async function resolveAccount(inst, { accountId = '', account = null } = {}) {
+async function resolveAccount(inst, { accountId = '', account = null, refresh = true } = {}) {
   const paths = errorPaths(inst)
   let selected = account
   if (!selected) {
@@ -530,9 +554,11 @@ async function resolveAccount(inst, { accountId = '', account = null } = {}) {
     }
   }
   if (!selected) throw createLaunchError('NO_ACCOUNT', { paths })
-  if (account) return account
+  if (account || !refresh) return selected
   try {
-    return (await ensureFreshAccount(selected)) || selected
+    const fresh = await ensureFreshAccount(selected)
+    if (!fresh) throw new Error('账户已被移除')
+    return fresh
   } catch (e) {
     if (isAbortError(e)) throw e
     const name = selected.name || selected.id || ''
@@ -629,7 +655,7 @@ async function resolveWorldLaunch(inst, paths, world) {
   return { versionInfo, options }
 }
 
-async function assemblePlan(inst, paths, versionInfo, java, javaMajor, launchAccount, signal, options = instanceLaunchOptions(inst)) {
+async function assemblePlan(inst, paths, versionInfo, java, javaMajor, launchAccount, signal, options = instanceLaunchOptions(inst), previewOnly = false) {
   const { version, chain, rootId } = versionInfo
   const clientJarVersion = versionJarFor(version, rootId)
   const clientJar = resolveClientJar(paths, clientJarVersion)
@@ -663,7 +689,8 @@ async function assemblePlan(inst, paths, versionInfo, java, javaMajor, launchAcc
   plan.rootId = rootId
   plan.preview = previewCommand(plan, java.path)
 
-  if (launchAccount.type === 'authlib' && launchAccount.authlibServer) {
+  plan.authlibRequired = launchAccount.type === 'authlib' && !!launchAccount.authlibServer
+  if (plan.authlibRequired && !previewOnly) {
     const authlib = await ensureAuthlibInjector(launchAccount.authlibServer, { signal })
     if (authlib?.jar) {
       plan.jvmArgs.push(`-javaagent:${authlib.jar}=${launchAccount.authlibServer}`, '-Dauthlibinjector.side=client')
@@ -712,11 +739,11 @@ export async function prepareLaunch(instanceId, { accountId = '', signal, accoun
     throw new Error('实例尚未安装完成，请先等待安装或执行“检查并修复文件”')
   }
   const worldLaunch = world === undefined ? null : await resolveWorldLaunch(inst, knownPaths, world)
-  const paths = ensureInstanceDirs(inst)
-  const launchAccount = await resolveAccount(inst, { accountId, account })
+  const paths = knownPaths
+  const launchAccount = await resolveAccount(inst, { accountId, account, refresh: false })
   const versionInfo = worldLaunch?.versionInfo || await resolveVersion(inst, paths)
   const { java: pickedJava, javaMajor } = await resolveJavaRuntime(inst, versionInfo.version, paths, { java })
-  const plan = await assemblePlan(inst, paths, versionInfo, pickedJava, javaMajor, launchAccount, signal, worldLaunch?.options)
+  const plan = await assemblePlan(inst, paths, versionInfo, pickedJava, javaMajor, launchAccount, signal, worldLaunch?.options, true)
   plan.missing = missingFiles(inst, plan, paths)
   return plan
 }
@@ -982,7 +1009,7 @@ async function spawnGame(session, plan, paths) {
 function waitForWindow(session, child, { signal, onTick } = {}) {
   return new Promise((resolve) => {
     if (session.exited || child.exitCode !== null) return resolve('exit')
-    if (signal?.aborted) return resolve('abort')
+    if (signal?.aborted || session.stopping) return resolve('abort')
 
     let done = false
     let cursor = Number(session.seq) || 0
@@ -1003,13 +1030,24 @@ function waitForWindow(session, child, { signal, onTick } = {}) {
       return hit
     }
 
-    const finish = (reason) => {
-      if (done) return
-      done = true
-      clearInterval(timer)
+    const cleanupWindowWatch = () => {
+      session.stopWindowWatch = null
       stopPoll()
       child.removeListener('exit', onExit)
       try { signal?.removeEventListener?.('abort', onAbort) } catch {}
+    }
+    const finish = (reason) => {
+      const awaitingNativeWindow = !done && reason === 'window' && process.platform === 'win32'
+        && !session.nativeWindowSeen && !session.clientReady
+      if (awaitingNativeWindow) {
+        // 普通启动日志可推进面板；继续等原生窗口或客户端初始化确认后再允许自动关窗。
+        session.stopWindowWatch = cleanupWindowWatch
+      } else {
+        cleanupWindowWatch()
+      }
+      if (done) return
+      done = true
+      clearInterval(timer)
       resolve(reason)
     }
     const onExit = () => finish('exit')
@@ -1019,15 +1057,19 @@ function waitForWindow(session, child, { signal, onTick } = {}) {
     try { signal?.addEventListener?.('abort', onAbort, { once: true }) } catch {}
 
     const stopPollWatch = watchProcessWindow(session.pid || child.pid, (kind) => {
-      if (kind === 'window') { session.nativeWindowSeen = true; finish('window') }
-      else if (kind === 'gone') finish('exit')
+      if (signal?.aborted || session.stopping) return finish('abort')
+      if (kind === 'gone' || session.exited || child.exitCode !== null) return finish('exit')
+      if (kind === 'window') {
+        session.nativeWindowSeen = true
+        finish('window')
+      }
     })
     stopPoll = stopPollWatch
 
     timer = setInterval(() => {
-      if (scanNewLines()) return finish('window')
       if (session.exited || child.exitCode !== null) return finish('exit')
-      if (signal?.aborted) return finish('abort')
+      if (signal?.aborted || session.stopping) return finish('abort')
+      if (session.clientReady || scanNewLines()) return finish('window')
       try { onTick?.(Math.max(0, Math.round((Date.now() - startedAt) / 1000))) } catch {}
     }, 1000)
   })
@@ -1437,8 +1479,19 @@ export async function startInstance(instanceId, { accountId = '', resolveServer,
     throw worldQuickPlayError('CONFLICT', '单人世界和多人直连不能同时启动。', '请选择一个启动目标。', instancePaths(inst))
   }
 
-  startingInstances.add(instanceId)
+  const paths = instancePaths(inst)
+  const directory = gameDirKey(paths.gameDir)
+  const directoryReserved = key => [...startingInstances].some(([id, reserved]) => id !== instanceId && reserved === key)
+  const directoryBusy = () => createLaunchError('ALREADY_RUNNING', {
+    message: '此游戏目录已由另一个实例占用，请先关闭该实例。',
+    paths: errorPaths(inst, paths)
+  })
+  if (directoryReserved(directory)) throw directoryBusy()
+  startingInstances.set(instanceId, directory)
   try {
+    const key = await directoryKey(paths.gameDir)
+    if (directoryReserved(key)) throw directoryBusy()
+    startingInstances.set(instanceId, key)
     // 启动前刷新进程表：启动器重启后内存里没有 session，但游戏可能还在跑。
     // 不强制绕缓存——bootstrap/status 轮询刚扫过时直接用结果，避免启动请求被
     // PowerShell 扫描阻塞；缓存过期（4 秒）时 refresh 会自行重新扫描。
@@ -1451,8 +1504,8 @@ export async function startInstance(instanceId, { accountId = '', resolveServer,
         paths: errorPaths(inst, instancePaths(inst))
       })
     }
+    if (await runningInDirectory(key)) throw directoryBusy()
 
-    const paths = instancePaths(inst)
     const worldLaunch = world === undefined ? null : await resolveWorldLaunch(inst, paths, world)
     if (resolveServer) {
       // 持锁恢复后再核对入服清单，服务器地址只对本次启动生效。
@@ -1462,6 +1515,7 @@ export async function startInstance(instanceId, { accountId = '', resolveServer,
       await recoverModUpdate(inst)
     }
     const session = makeSession(inst, paths)
+    session.directoryKey = key
     session.launchAttemptId = beginLaunchAttempt(inst, session.startedAt, { world })
     sessions.set(instanceId, session)
 
@@ -1552,11 +1606,11 @@ async function waitForProcessGone(pid, timeoutMs) {
   return !isProcessAlive(pid)
 }
 
-function scheduleExternalStop(instanceId, pid) {
+function scheduleExternalStop(instanceId, process) {
   const previous = externalStopping.get(instanceId)
   if (previous?.timer) clearTimeout(previous.timer)
-  const entry = { pid, startedAt: Date.now(), attempts: 0, timer: null }
-  entry.timer = setTimeout(() => { void escalateExternalStop(instanceId, pid) }, EXTERNAL_STOP_GRACE_MS)
+  const entry = { process, startedAt: Date.now(), attempts: 0, timer: null }
+  entry.timer = setTimeout(() => { void escalateExternalStop(instanceId, entry) }, EXTERNAL_STOP_GRACE_MS)
   entry.timer.unref?.()
   externalStopping.set(instanceId, entry)
 }
@@ -1571,9 +1625,15 @@ async function forgetDetectedProcess(instanceId) {
 }
 
 /** 宽限期到了还没退出就强制结束；再次失败则恢复「运行中」让用户重试。 */
-async function escalateExternalStop(instanceId, pid) {
-  const entry = externalStopping.get(instanceId)
-  if (!entry || entry.pid !== pid) return
+async function escalateExternalStop(instanceId, entry) {
+  if (externalStopping.get(instanceId) !== entry) return
+  const { pid } = entry.process
+  const detected = await refreshRunningGames({ force: true })
+  if (externalStopping.get(instanceId) !== entry) return
+  if (detected.error || !sameGameProcess(entry.process, runningGameTracker.get(instanceId))) {
+    externalStopping.delete(instanceId)
+    return
+  }
   if (isProcessAlive(pid)) await forceKillProcess(pid)
   if (await waitForProcessGone(pid, 3000)) {
     await forgetDetectedProcess(instanceId)
@@ -1584,7 +1644,7 @@ async function escalateExternalStop(instanceId, pid) {
     externalStopping.delete(instanceId)
     return
   }
-  entry.timer = setTimeout(() => { void escalateExternalStop(instanceId, pid) }, 5000)
+  entry.timer = setTimeout(() => { void escalateExternalStop(instanceId, entry) }, 5000)
   entry.timer.unref?.()
 }
 
@@ -1594,8 +1654,9 @@ async function stopDetectedInstance(instanceId, detected, { force = false } = {}
     runningGameTracker.forget(instanceId)
     return { ok: false, error: '游戏进程已经退出' }
   }
+  if (!detected.startedAt) return { ok: false, error: '无法确认游戏进程的身份，请在游戏窗口中退出。' }
   const pendingStop = externalStopping.get(instanceId)
-  if (pendingStop?.pid === detected.pid) return { ok: true, stopping: true, pid: detected.pid, external: true }
+  if (sameGameProcess(pendingStop?.process, detected)) return { ok: true, stopping: true, pid: detected.pid, external: true }
   if (force) {
     const result = await forceKillProcess(detected.pid)
     if (await waitForProcessGone(detected.pid, 3000)) {
@@ -1609,7 +1670,7 @@ async function stopDetectedInstance(instanceId, detected, { force = false } = {}
     await forgetDetectedProcess(instanceId)
     return { ok: true, pid: detected.pid, external: true }
   }
-  scheduleExternalStop(instanceId, detected.pid)
+  scheduleExternalStop(instanceId, detected)
   return {
     ok: true,
     stopping: true,
@@ -1620,12 +1681,16 @@ async function stopDetectedInstance(instanceId, detected, { force = false } = {}
   }
 }
 
-export async function stopInstance(instanceId, { force = false } = {}) {
+export async function stopInstance(instanceId, { force = false, target = null } = {}) {
   const session = sessions.get(instanceId)
   const state = launchStates.get(instanceId)
+  const matchesTarget = (pid, startedAt) => !target || (target.pid === pid && target.startedAt === startedAt)
+  const changed = { ok: false, error: '显示的游戏进程已经变化，请刷新后重新选择。' }
   if (session?.proc) {
+    if (!matchesTarget(session.proc.pid || session.pid, session.startedAt)) return changed
     session.stopping = true
     session.status = 'stopping'
+    session.stopWindowWatch?.()
     if (state) updateState(state, { cancellable: false, detail: force ? '正在强制结束游戏进程…' : '正在结束游戏进程…' })
     pushLine(session, force ? '正在强制结束游戏进程…' : '正在结束游戏进程…')
     const child = session.proc
@@ -1645,13 +1710,18 @@ export async function stopInstance(instanceId, { force = false } = {}) {
   }
   if (session && session.status === 'stopping') return { ok: true, stopping: true, pid: session.pid || 0, external: false }
   if (state && (state.status === 'preparing' || state.status === 'spawning')) {
+    if (!matchesTarget(session?.pid || 0, session?.startedAt)) return changed
     return await cancelLaunch(instanceId)
   }
 
   // 内存里没有子进程：可能是启动器重启后接管的游戏，按 PID 关闭。
-  await refreshRunningGames({ force: true })
+  const scan = await refreshRunningGames({ force: true })
+  if (scan.error) return { ok: false, error: '无法确认游戏进程的身份，请稍后重试。' }
   const detected = runningGameTracker.get(instanceId)
-  if (detected) return await stopDetectedInstance(instanceId, detected, { force })
+  if (detected) {
+    if (!matchesTarget(detected.pid, detected.startedAt)) return changed
+    return await stopDetectedInstance(instanceId, detected, { force })
+  }
   return { ok: false, error: '游戏未在运行' }
 }
 

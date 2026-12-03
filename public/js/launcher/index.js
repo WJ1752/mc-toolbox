@@ -11,13 +11,14 @@ import { btn, field, input, select, toggle, progress, spinner, iconBtn, openPath
 import { icon } from '../ui/icons.js'
 import { openContextMenu, closeContextMenu } from '../ui/contextmenu.js'
 import { bus } from '../core/bus.js'
+import { isActiveJob, rememberLauncherJobs } from '../core/jobs.js'
 import { launcherApi as api } from './api.js'
 import * as ui from './ui.js'
 import { optimizedJvmArgs, hasOptimizedJvm } from './jvm.js'
 import { openGameDirSetup } from './setup.js'
 import { openPackUpdate } from './pack-update.js'
 import { openLaunchComparison } from './launch-comparison.js'
-import { initUpdateChecker, disposeUpdateChecker, checkForUpdates } from './update.js'
+import { initUpdateChecker, disposeUpdateChecker, checkForUpdates, closeAppWindow } from './update.js'
 
 const TABS = [
   ['overview', '概览'],
@@ -741,6 +742,7 @@ function stopFriendsNotifier() {
 
 async function loadBootstrap({ silent = false } = {}) {
   if (!silent) state.loading = true
+  const requestedAt = performance.now()
   const data = await api.bootstrap()
   state.settings = data.settings
   state.root = data.root
@@ -757,7 +759,7 @@ async function loadBootstrap({ silent = false } = {}) {
   } else if (!state.detection?.error) {
     state.detectionErrorShown = false
   }
-  state.jobs = data.jobs || []
+  state.jobs = rememberLauncherJobs(data.jobs || [], requestedAt)
   // 实例被删除后，旧的启动状态不再有意义。
   const alive = new Set(state.instances.map((item) => item.id))
   for (const key of [...state.launchStates.keys()]) {
@@ -770,7 +772,9 @@ async function loadBootstrap({ silent = false } = {}) {
   if (!exists) state.selectedId = data.selectedInstance || state.instances[0]?.id || ''
   state.loading = false
   state.error = ''
-  for (const job of state.jobs) state.lastJobState.set(job.id, job.status)
+  for (const job of state.jobs) {
+    if (!state.lastJobState.has(job.id)) state.lastJobState.set(job.id, job.status)
+  }
   updateRunningIndicators()
   renderAccountCard()
   renderInstanceList()
@@ -1391,9 +1395,9 @@ function renderHero(inst, detail, session) {
       return
     }
     const failedBefore = currentLaunch?.status === 'failed' || sessionOf(inst.id)?.status === 'failed'
-    const label = !inst.installed ? '修复并启动' : failedBefore ? '重新启动' : '启动游戏'
-    launchBtn.append(icon('play', { size: 17 }), h('span', {}, label))
-    launchBtn.onclick = () => launchSelected()
+    const label = inst.packIncomplete ? '继续安装整合包' : !inst.installed ? '修复并启动' : failedBefore ? '重新启动' : '启动游戏'
+    launchBtn.append(icon(inst.packIncomplete ? 'download' : 'play', { size: 17 }), h('span', {}, label))
+    launchBtn.onclick = inst.packIncomplete ? () => repairInstance(inst) : () => launchSelected()
   }
   paintLaunch()
   launchProgress.paint(heroLaunchState(inst, session), session)
@@ -2058,6 +2062,37 @@ async function launchSelected() {
   return await launchInstance(inst)
 }
 
+const closeAfterLaunch = new Map()
+
+function matchesReadyLaunch(session, attempt) {
+  return session?.startedAt === attempt.startedAt && session.status === 'running' && session.ready === true && !session.detected
+}
+
+function checkCloseOnLaunch() {
+  for (const [id, attempt] of closeAfterLaunch) {
+    const session = sessionOf(id)
+    if (!state.settings?.closeOnLaunch || session?.startedAt > attempt.startedAt
+        || (session?.startedAt === attempt.startedAt && (!isRunningSession(session) || session.status === 'stopping'))) {
+      clearTimeout(attempt.timer)
+      closeAfterLaunch.delete(id)
+      continue
+    }
+    if (!matchesReadyLaunch(session, attempt) || attempt.timer) continue
+    attempt.timer = setTimeout(async () => {
+      try {
+        const latest = await api.runtimeStatus(id)
+        const current = latest.sessions?.find(item => item.instanceId === id)
+        if (closeAfterLaunch.get(id) !== attempt || !state.settings?.closeOnLaunch || !matchesReadyLaunch(current, attempt)) return
+        for (const pending of closeAfterLaunch.values()) clearTimeout(pending.timer)
+        closeAfterLaunch.clear()
+        closeAppWindow()
+      } catch {} finally {
+        attempt.timer = null
+      }
+    }, 2000)
+  }
+}
+
 async function launchInstance(inst, world) {
   if (!inst) { showView('install'); return }
   // 未安装完成也允许发起一次启动：后端会返回 VERSION_JSON_MISSING /
@@ -2096,13 +2131,14 @@ async function launchInstance(inst, world) {
 
     const result = await api.launch(inst.id, account.id, world)
     if (result?.launch) rememberLaunch(inst.id, result.launch, { notify: false })
+    if (state.settings?.closeOnLaunch && result?.session?.startedAt) {
+      clearTimeout(closeAfterLaunch.get(inst.id)?.timer)
+      closeAfterLaunch.set(inst.id, { startedAt: result.session.startedAt, timer: null })
+    }
     toast('正在启动 Minecraft…', 'ok')
     await pollStatus(true)
     // hero 常驻，切到日志 tab 不会丢失进度块；不在实例页时不操作隐藏的 tab。
     if (state.view === 'instance' && state.selectedId === inst.id) setTab('logs')
-    if (state.settings?.closeOnLaunch) {
-      setTimeout(() => { try { navigator.sendBeacon('/api/shutdown') } catch {} }, 2500)
-    }
   } catch (e) {
     state.launchStates.delete(inst.id)
     updateHeroRuntime()
@@ -2172,7 +2208,7 @@ async function stopInstanceById(inst, { confirm = true } = {}) {
   state.stoppingIds.add(inst.id)
   markSessionStopping(inst.id)
   try {
-    const result = await api.stop(inst.id, external ? false : true)
+    const result = await api.stop(inst.id, !external, { pid: session.pid, startedAt: session.startedAt })
     if (result && result.ok === false) throw new Error(result.error || '服务端未能停止游戏')
     toast(external ? '已请求关闭游戏，正在等待进程退出' : '已请求停止游戏', 'ok')
   } catch (e) {
@@ -2237,8 +2273,16 @@ function openLaunchAnother(current = null) {
 
 async function repairInstance(inst) {
   try {
-    const result = await api.repairInstance(inst.id)
-    toast('已开始检查并修复文件', 'ok')
+    let result
+    try {
+      result = await api.repairInstance(inst.id)
+    } catch (error) {
+      if (error.code !== 'PACK_ARCHIVE_REQUIRED') throw error
+      const source = await pickFile('', { title: '选择原整合包文件', exts: ['.mrpack', '.zip'] })
+      if (!source) return
+      result = await api.repairInstance(inst.id, source)
+    }
+    toast(result?.job?.type === 'pack' ? '已开始继续安装整合包' : '已开始检查并修复文件', 'ok')
     await pollStatus(true)
     if (result?.job?.id) state.lastJobState.set(result.job.id, result.job.status)
   } catch (e) {
@@ -2634,7 +2678,8 @@ async function showCommandPreview(inst, copy = false) {
       size: 'xl',
       body: h('div', { class: 'lp-preview' },
         h('pre', { class: 'lp-pre' }, preview.preview),
-        preview.missing?.length ? h('div', { class: 'lp-hint' }, `缺少 ${preview.missing.length} 个文件：` + preview.missing.slice(0, 8).join('、')) : null
+        preview.missing?.length ? h('div', { class: 'lp-hint' }, `缺少 ${preview.missing.length} 个文件：` + preview.missing.slice(0, 8).join('、')) : null,
+        preview.authlibRequired ? h('div', { class: 'lp-hint' }, '实际启动时会准备并加载 authlib-injector。') : null
       ),
       buttons: [
         { label: '复制', class: 'btn', onClick: async () => { const ok = await copyText(preview.preview); toast(ok ? '已复制' : '复制失败', ok ? 'ok' : 'err') } },
@@ -2788,20 +2833,23 @@ async function pollStatus(force = false) {
   const request = {}
   pendingPoll = request
   const launchId = state.active ? state.selectedId : ''
+  const requestedAt = performance.now()
   try {
     const data = await api.runtimeStatus(launchId)
     if (pendingPoll !== request) return
     if (data.launch) rememberLaunch(launchId, data.launch)
     const previousSessions = state.sessions
     state.sessions = data.sessions || []
+    checkCloseOnLaunch()
     state.detection = data.detection || state.detection
-    state.jobs = data.jobs || []
+    state.jobs = rememberLauncherJobs(data.jobs || [], requestedAt)
     state.activeCommunityJobs = data.activeCommunityJobs
     const recent = data.recentWorld
     if (recent?.instanceId !== state.recentWorld?.instanceId || recent?.world !== state.recentWorld?.world) {
       state.recentWorld = recent
       paintRecentWorld()
     }
+    detectJobChanges()
     if (!state.active) { emitStatus(); return }
     for (const id of [...state.stoppingIds]) {
       if (!state.sessions.some((item) => item.instanceId === id && isRunningSession(item))) state.stoppingIds.delete(id)
@@ -2822,7 +2870,6 @@ async function pollStatus(force = false) {
     updateRunningIndicators()
     updateHeroRuntime()
     paintRunningPanel()
-    detectJobChanges()
     emitStatus()
   } catch {} finally {
     if (pendingPoll === request) pendingPoll = null
@@ -2847,40 +2894,34 @@ function paintRecentWorld() {
 }
 
 function detectJobChanges() {
-  const active = state.jobs.filter((job) => ['queued', 'running', 'installing', 'cancelling'].includes(job.status))
+  const active = state.jobs.filter(isActiveJob)
   const totalActive = active.length + state.activeCommunityJobs
-  let finished = null
+  const finished = []
   for (const job of state.jobs) {
     const prev = state.lastJobState.get(job.id)
     if (prev && prev !== job.status && ['done', 'failed', 'cancelled'].includes(job.status) && !state.finishedNotified.has(job.id)) {
       state.finishedNotified.add(job.id)
-      finished = job
+      finished.push(job)
     }
     state.lastJobState.set(job.id, job.status)
   }
-  if (finished) {
-    if (finished.status === 'done') {
-      const kind = finished.type === 'pack' ? '整合包' : finished.type === 'update' ? '模组更新' : finished.type === 'repair' ? '修复' : '实例'
-      toast(`${kind}「${finished.name || finished.mc}」完成`, 'ok')
+  for (const job of finished) {
+    const name = job.name || job.mc || '未命名'
+    if (job.status === 'done') {
+      const kind = job.type === 'pack' ? '整合包' : job.type === 'update' ? '模组更新' : job.type === 'repair' ? '修复' : '实例'
+      toast(`${kind}「${name}」完成`, 'ok')
       // 整合包可能「完成但缺内容」：CurseForge 作者禁止第三方下载的光影/资源包会被
       // 跳过。完成 toast 之外再弹一条警告，避免用户以为已经装全了。
-      if (finished.type === 'pack' && /缺 \d+ 个/.test(String(finished.detail || ''))) {
-        toast(String(finished.detail), 'warn', 9000)
+      if (job.type === 'pack' && /缺 \d+ 个/.test(String(job.detail || ''))) {
+        toast(String(job.detail), 'warn', 9000)
       }
-      refreshAll().then(() => {
-        if (finished.instanceId && state.instances.some((item) => item.id === finished.instanceId)) {
-          if (!state.selectedId) selectInstance(finished.instanceId)
-        }
-      })
-    } else if (finished.status === 'failed') {
-      toast(`安装失败：${finished.error || finished.detail || '请查看任务日志'}`, 'err')
-      // 失败/取消时服务端会删掉这次新建的半成品实例；列表不刷新的话，
-      // 点进去只会看到「实例不存在」。
-      refreshAll().catch(() => {})
-    } else if (finished.status === 'cancelled') {
-      refreshAll().catch(() => {})
+    } else if (job.status === 'failed') {
+      toast(`「${name}」失败：${job.error || job.detail || '请查看任务日志'}`, 'err')
+    } else {
+      toast(`已取消「${name}」`, 'info')
     }
   }
+  if (finished.length) void refreshAll()
   const nav = navWrapEl?.querySelector('[data-nav="downloads"]')
   if (nav) {
     let badge = nav.querySelector('.lp-nav-badge')
@@ -2898,7 +2939,7 @@ function detectJobChanges() {
 function emitStatus() {
   const running = state.sessions.filter(isRunningSession)
   const selectedSession = sessionOf(state.selectedId)
-  const activeJobs = state.jobs.filter((job) => ['queued', 'running', 'installing'].includes(job.status)).length +
+  const activeJobs = state.jobs.filter(isActiveJob).length +
     state.activeCommunityJobs
   bus.emit('launcher:status', {
     runningCount: running.length,

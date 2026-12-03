@@ -4,6 +4,8 @@ import { DEFAULT_SETTINGS } from './defaults.js'
 
 const monitors = () => store.get('monitors', { items: [] })
 const runtime = new Map() // id -> { history, current, fails, streakFails, lastAttempt, checking, totalChecks, totalOk }
+const activeChecks = new Map()
+const requestedChecks = new Map()
 
 // 轮询间隔的合法区间（秒）。旧实现把下限硬编码成 5 秒，导致「1 秒轮询」被静默改回 5 秒。
 const MIN_INTERVAL = 1
@@ -21,6 +23,7 @@ function clampInterval(value, fallback = DEFAULT_SETTINGS.monitor.defaultInterva
 }
 
 let tickTimer = null
+let historyTimer = null
 let running = false
 
 function settingsNow() {
@@ -42,18 +45,13 @@ function ensureRuntime(id) {
       streakFails: 0,
       lastAttempt: 0,
       checking: false,
+      targetRevision: 0,
+      historyRevision: 0,
       totalChecks: 0,
       totalOk: 0
     })
   }
   return runtime.get(id)
-}
-
-// 正在进行的探测数；用于跨 tick 维持全局并发上限。
-function inFlight() {
-  let n = 0
-  for (const r of runtime.values()) if (r.checking) n++
-  return n
 }
 
 function loadHistory() {
@@ -65,10 +63,18 @@ function loadHistory() {
 }
 
 function persistHistory(force = false) {
+  if (!force) {
+    if (!historyTimer) {
+      historyTimer = setTimeout(() => persistHistory(true), 15000)
+      historyTimer.unref?.()
+    }
+    return
+  }
+  clearTimeout(historyTimer)
+  historyTimer = null
   const byId = {}
   for (const [id, r] of runtime.entries()) byId[id] = r.history
   store.set('history', { byId, updatedAt: Date.now() })
-  if (!force) store.schedule('history', 15000)
 }
 
 export function statsOf(r) {
@@ -96,9 +102,8 @@ export function statsOf(r) {
   }
 }
 
-async function runCheck(mon) {
-  const r = ensureRuntime(mon.id)
-  if (r.checking) return
+async function runCheck(mon, r) {
+  const { targetRevision, historyRevision } = r
   r.checking = true
   r.lastAttempt = Date.now()
   try {
@@ -116,7 +121,7 @@ async function runCheck(mon) {
     } catch (e) {
       result = { ok: false, error: e.message, latency: null, data: null }
     }
-    r.totalChecks++
+    if (runtime.get(mon.id) !== r || r.targetRevision !== targetRevision) return
     const point = {
       t: Date.now(),
       ok: result.ok ? 1 : 0,
@@ -124,7 +129,6 @@ async function runCheck(mon) {
       players: result.data?.players?.online ?? null
     }
     if (result.ok) {
-      r.totalOk++
       r.streakFails = 0
     } else {
       r.streakFails++
@@ -141,36 +145,69 @@ async function runCheck(mon) {
       checkedAt: point.t,
       resolved: { host: result.resolvedHost, port: result.resolvedPort, ip: result.ip, viaSrv: result.viaSrv }
     }
-    r.history.push(point)
-    const cap = Math.max(60, s.monitor.historyPoints)
-    if (r.history.length > cap) r.history.splice(0, r.history.length - cap)
+    if (r.historyRevision === historyRevision) {
+      r.totalChecks++
+      if (result.ok) r.totalOk++
+      r.history.push(point)
+      const cap = Math.max(60, s.monitor.historyPoints)
+      if (r.history.length > cap) r.history.splice(0, r.history.length - cap)
+      persistHistory()
+    }
   } catch (e) {
     // 单个监测项的异常不能让该项永久停在「检查中」，也不能让 tick 中断。
-    r.current = { ...(r.current || {}), ok: false, error: e.message || '检查失败', checkedAt: Date.now() }
+    if (runtime.get(mon.id) === r && r.targetRevision === targetRevision) {
+      r.current = { ...(r.current || {}), ok: false, error: e.message || '检查失败', checkedAt: Date.now() }
+    }
   } finally {
     r.checking = false
-    try { store.schedule('history', 15000) } catch {}
   }
 }
 
-async function tick() {
-  if (!running) return
+function startCheck(mon) {
+  const r = ensureRuntime(mon.id)
+  const task = runCheck(mon, r).finally(() => {
+    activeChecks.delete(mon.id)
+    tick()
+  })
+  activeChecks.set(mon.id, { task, revision: r.targetRevision })
+  return task
+}
+
+function requestCheck(id) {
+  const active = activeChecks.get(id)
+  if (active && active.revision === runtime.get(id)?.targetRevision) return active.task
+  const pending = requestedChecks.get(id)
+  if (pending) return pending.task
+  let complete
+  const task = new Promise(resolve => { complete = resolve })
+  requestedChecks.set(id, { task, complete })
+  tick()
+  return task
+}
+
+function tick() {
+  if (!running && !requestedChecks.size) return
   const s = settingsNow()
-  const items = monitors().items.filter((m) => m.paused !== true)
+  const items = monitors().items
+  let free = Math.max(1, s.network.concurrency || 8) - activeChecks.size
+  if (free <= 0) return
+  for (const [id, request] of requestedChecks) {
+    if (activeChecks.has(id)) continue
+    requestedChecks.delete(id)
+    const mon = items.find(item => item.id === id)
+    if (!mon) { request.complete(); continue }
+    void startCheck(mon).then(request.complete)
+    if (--free <= 0) return
+  }
+  if (!running) return
   const now = Date.now()
   const due = items.filter((m) => {
-    const r = ensureRuntime(m.id)
-    if (r.checking) return false
+    if (m.paused === true || activeChecks.has(m.id)) return false
     // 每次都从库里现算间隔，不缓存：编辑后下一拍就生效，无需重启引擎。
     const interval = clampInterval(m.interval, s.monitor.defaultInterval) * 1000
-    return now - r.lastAttempt >= interval
-  })
-  const limit = Math.max(1, s.network.concurrency || 8)
-  // 节拍比最小间隔细，上一拍可能仍有探测未结束，用剩余名额维持全局并发上限。
-  const free = limit - inFlight()
-  if (free <= 0) return
-  const batch = due.slice(0, free)
-  await Promise.all(batch.map((m) => runCheck(m).catch(() => {})))
+    return now - ensureRuntime(m.id).lastAttempt >= interval
+  }).sort((a, b) => runtime.get(a.id).lastAttempt - runtime.get(b.id).lastAttempt)
+  for (const mon of due.slice(0, free)) void startCheck(mon)
 }
 
 export function startEngine() {
@@ -213,10 +250,10 @@ export function listMonitors() {
 
 export function addMonitor(data) {
   const s = settingsNow()
-  const parsed = parseAddress(data.host, data.port || (data.type === 'bedrock' ? s.network.bedrockPort : s.network.javaPort))
+  const parsed = parseAddress(data.host, data.port || null)
   const mon = {
     id: 'm_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-    name: (data.name || '').trim() || parsed.host + ':' + parsed.port,
+    name: (data.name || '').trim() || parsed.host + (parsed.port ? ':' + parsed.port : ''),
     host: parsed.host,
     port: parsed.port,
     type: data.type || s.network.defaultType || 'auto',
@@ -230,7 +267,7 @@ export function addMonitor(data) {
   db.items.push(mon)
   store.set('monitors', db)
   ensureRuntime(mon.id)
-  setTimeout(() => runCheck(mon).catch(() => {}), 50)
+  void requestCheck(mon.id)
   return mon
 }
 
@@ -238,6 +275,8 @@ export function updateMonitor(id, patch) {
   const db = monitors()
   const idx = db.items.findIndex((m) => m.id === id)
   if (idx < 0) return null
+  const mon = db.items[idx]
+  const previousTarget = [mon.host, mon.port, mon.type]
   const allowed = ['name', 'host', 'port', 'type', 'interval', 'color', 'paused', 'metric']
   for (const k of allowed) {
     if (patch[k] === undefined) continue
@@ -248,6 +287,13 @@ export function updateMonitor(id, patch) {
       continue
     }
     db.items[idx][k] = patch[k]
+  }
+  if ([mon.host, mon.port, mon.type].some((value, i) => value !== previousTarget[i])) {
+    const r = ensureRuntime(id)
+    r.targetRevision++
+    r.current = null
+    r.streakFails = 0
+    r.lastAttempt = 0
   }
   store.set('monitors', db)
   return db.items[idx]
@@ -292,6 +338,8 @@ export function removeMonitor(id) {
   // 没删到东西要如实返回，否则「清空历史」被 :id 路由抢走时前端毫不知情。
   if (db.items.length === before) return false
   store.set('monitors', db)
+  requestedChecks.get(id)?.complete()
+  requestedChecks.delete(id)
   runtime.delete(id)
   const h = store.get('history', { byId: {} })
   if (h.byId) delete h.byId[id]
@@ -300,10 +348,10 @@ export function removeMonitor(id) {
 }
 
 export async function checkNow(id) {
+  if (!monitors().items.some((m) => m.id === id)) return null
+  await requestCheck(id)
   const mon = monitors().items.find((m) => m.id === id)
-  if (!mon) return null
-  await runCheck(mon)
-  return snapshotOne(mon)
+  return mon ? snapshotOne(mon) : null
 }
 
 export function snapshotOne(mon) {
@@ -311,6 +359,7 @@ export function snapshotOne(mon) {
   return {
     ...mon,
     status: r.current,
+    checking: r.checking,
     stats: statsOf(r),
     history: r.history.slice(-Math.max(60, settingsNow().monitor.chartRange || 120))
   }
@@ -332,12 +381,14 @@ export function clearHistory(id) {
       r.history = []
       r.totalChecks = 0
       r.totalOk = 0
+      r.historyRevision++
     }
   } else {
     for (const r of runtime.values()) {
       r.history = []
       r.totalChecks = 0
       r.totalOk = 0
+      r.historyRevision++
     }
   }
   persistHistory(true)

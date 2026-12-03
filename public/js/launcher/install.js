@@ -598,7 +598,7 @@ function buildView(ctx, container, initialTab) {
     onclick: () => { if (!pack.busy) packFileInput.click() },
     onkeydown: (e) => { if ((e.key === 'Enter' || e.key === ' ') && !pack.busy) { e.preventDefault(); packFileInput.click() } }
   }, icon('upload', { size: 22 }), h('b', {}, '拖入整合包，或点击选择'),
-  h('span', { class: 'lp-hint' }, '支持 Modrinth .mrpack 与 CurseForge .zip'), packFileInput)
+  h('span', { class: 'lp-hint' }, '支持 .mrpack、CurseForge、MultiMC / Prism 和工具箱 ZIP'), packFileInput)
   // 安装页的拖放区由自己处理，必须阻止冒泡，否则根节点的整页拖放处理器
   // 会把同一个文件再上传一次，最终创建两个安装任务。
   dropEl.addEventListener('dragenter', (e) => { e.preventDefault(); e.stopPropagation() })
@@ -697,7 +697,7 @@ function buildView(ctx, container, initialTab) {
       row('row wrap', h('span', { class: 'lp-hint', style: { flex: 'none' } }, 'MC 版本'), packVersionCombo.el, packFilterLine),
       packCfHint, packCfGuide, packSearchNotice, packSearchStatus, packSearchError, packResults, packPager.el))
   const packLocalPane = h('div', { style: { ...paneStyle, display: 'none' } },
-    card('选择本地整合包', 'Modrinth / CurseForge / 本工具导出的整合包',
+    card('选择本地整合包', 'Modrinth / CurseForge / MultiMC / Prism / 本工具导出的整合包',
       row('row wrap', h('div', { class: 'grow' }, packPathInput), packChooseBtn),
       packInspectHint, packMetaRow, h('div', { class: 'hr', style: { margin: '2px 0' } }),
       dropEl, uploadWrap, packError, row('row', packInstallBtn)))
@@ -743,7 +743,8 @@ function buildView(ctx, container, initialTab) {
       pack.path = path
       const kind = meta?.kind === 'modrinth' ? 'Modrinth'
         : meta?.kind === 'curseforge' ? 'CurseForge'
-          : meta?.kind === 'toolbox' ? '本工具导出的整合包' : '未知格式'
+          : meta?.kind === 'toolbox' ? '本工具导出的整合包'
+            : meta?.kind === 'multimc' ? 'MultiMC / Prism' : '未知格式'
       clear(packMetaRow)
       packMetaRow.append(badge(kind, meta?.kind === 'modrinth' ? 'info' : 'accent'),
         badge(meta?.mc || '未声明 MC 版本', meta?.mc ? '' : 'warn'),
@@ -1532,10 +1533,17 @@ function buildView(ctx, container, initialTab) {
       mcInput.setAttribute('aria-label', '该版本对应的 Minecraft 版本')
     }
     const mcError = h('div', { class: 'lp-hint bad', role: 'alert', style: { display: 'none' } })
+    const chosenDir = hint(item.gameDir || '')
+    chosenDir.title = item.gameDir || ''
+    const dirOptions = item.gameDirOptions?.length > 1 ? select(
+      item.gameDirOptions.map(dir => [dir, dir === item.root ? '共享目录' : '版本隔离目录']),
+      item.gameDir,
+      { ariaLabel: '导入后的游戏目录', onchange: value => { chosenDir.textContent = chosenDir.title = value } }
+    ) : null
     const button = btn(item.imported ? '已导入' : '导入', {
       size: 'sm', variant: item.imported ? 'ghost' : 'primary', disabled: item.imported,
       iconName: item.imported ? 'check' : 'download',
-      onClick: () => void doImport(item, button, mcInput, mcError)
+      onClick: () => void doImport(item, button, mcInput, mcError, dirOptions?.value)
     })
     return h('div', { class: 'lp-import-row', title: item.gameDir || item.root || '' },
       h('div', { class: 'lp-import-main' },
@@ -1548,10 +1556,10 @@ function buildView(ctx, container, initialTab) {
             icon('warning', { size: 12 }), ' 需要手动选择 MC 版本')
           : null,
         inputNeeded ? h('div', { class: 'row', style: { gap: '6px', marginTop: '3px' } }, mcInput) : null,
+        item.imported ? null : h('div', { class: 'col' }, dirOptions, chosenDir),
         mcError),
       h('div', { class: 'lp-import-actions', style: { flexWrap: 'wrap', justifyContent: 'flex-end' } },
         badge(item.source || '本地'),
-        item.isolated ? h('span', { class: 'badge info', title: '该版本自带 mods / saves，将使用版本目录作为游戏目录' }, '隔离目录') : null,
         item.hasJar ? null : h('span', { class: 'badge warn', title: '版本目录中缺少客户端 JAR，可能无法启动' }, '缺少 JAR'),
         manual
           ? h('span', { class: 'badge warn', title: item.imported ? '已导入实例，但扫描时未能自动识别 MC 版本' : '导入前必须手动填写 MC 版本' }, item.imported ? 'MC 未识别' : '需要手动选择 MC 版本')
@@ -1559,7 +1567,7 @@ function buildView(ctx, container, initialTab) {
         item.imported ? h('span', { class: 'badge ok' }, '已导入') : null,
         button))
   }
-  async function doImport(item, button, mcInput, mcError) {
+  async function doImport(item, button, mcInput, mcError, gameDir = '') {
     if (!item || item.imported) return
     show(importError, false)
     if (mcError) { mcError.textContent = ''; show(mcError, false) }
@@ -1581,7 +1589,8 @@ function buildView(ctx, container, initialTab) {
         versionId: item.versionId,
         name: '',
         group: '',
-        mc
+        mc,
+        gameDir
       })
       if (!isMounted()) return
       item.imported = true

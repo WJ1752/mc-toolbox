@@ -2,7 +2,10 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { convertPack, detectPackRuntime } from '../src/server/pack-converter.js'
+import { createHash } from 'node:crypto'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import { convertPack, detectPackRuntime, protectModDependencies } from '../src/server/pack-converter.js'
 
 const assert = (cond, msg) => { if (!cond) { console.error('✗ ' + msg); process.exit(1) } console.log('✓ ' + msg) }
 const assertRejects = async (promise, msg) => {
@@ -106,6 +109,38 @@ try {
   const brokenJar = makeZip([['mcmod.info', JSON.stringify([{ modid: 'brokenmod', name: 'Broken Mod', version: '1.0', requiredMods: ['not-installed'] }])]])
   await fsp.writeFile(path.join(brokenRoot, 'mods', 'broken.jar'), brokenJar)
   await assertRejects(convertPack({ source: brokenRoot, outputDir: base }), '生成前阻止缺少必需依赖的服务端包')
+
+  const selected = new Set(['library.jar', 'extra.jar'])
+  const { protectedBy } = protectModDependencies([
+    { path: 'library.jar', modid: 'library' },
+    { path: 'extra.jar', modid: 'extra' },
+    { path: 'required.jar', modid: 'required', dependencies: [{ id: 'library' }] }
+  ], selected)
+  assert(protectedBy.get('library.jar')?.has('required') && selected.size === 1 && selected.has('extra.jar'),
+    '批量清理保留依赖库并继续处理其余已选文件')
+
+  const server = createServer((_req, res) => res.end(serverJar))
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  try {
+    const toolbox = path.join(base, 'toolbox.zip')
+    await fsp.writeFile(toolbox, makeZip([['manifest.json', JSON.stringify({
+      manifestType: 'mc-toolbox', minecraft: { version: '26.3', modLoaders: [{ id: 'fabric-0.20.1' }] },
+      files: [{ path: 'mods/indexed.jar', fileSize: serverJar.length,
+        hashes: { sha512: createHash('sha512').update(serverJar).digest('hex') },
+        downloads: [`http://127.0.0.1:${server.address().port}/indexed.jar`] }]
+    })]]))
+    const outputs = await Promise.all([toolbox, source].map(input => convertPack({
+      source: input, outputDir: base, outputName: 'shared-server.zip'
+    })))
+    assert(outputs[0].runtime.mc === '26.3' && outputs[0].indexedFiles.downloaded === 1 &&
+      (await fsp.readFile(outputs[0].output)).includes(Buffer.from('mods/indexed.jar')),
+    '工具箱 ZIP 从清单下载并校验模组，识别新版 Minecraft')
+    assert(outputs[0].output !== outputs[1].output && outputs.every(result => fs.existsSync(result.output)),
+      '同时转换同名包时保留两个完整输出')
+  } finally {
+    await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+  }
   console.log('✓ 整合包转服务端测试全部通过')
 } finally {
   await fsp.rm(base, { recursive: true, force: true })

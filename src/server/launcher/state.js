@@ -13,6 +13,7 @@ import { safeName } from './launch-plan.js'
 
 export const STORE_KEY = 'launcher'
 export const LAUNCH_HISTORY_KEY = 'launcherLaunchHistory'
+export const PACK_MISSING_FILES = '.mc-toolbox-missing-files.txt'
 
 export const LOADERS = [
   { id: 'vanilla', label: '原版', hint: 'Mojang 官方客户端' },
@@ -418,6 +419,7 @@ function normalizeMemory(memory = {}) {
 export function normalizeInstance(input = {}, settings = getSettings()) {
   const loader = LOADERS.some((item) => item.id === input.loader) ? input.loader : 'vanilla'
   const mc = String(input.mc || '').trim()
+  const pending = input.pendingPack
   return {
     id: input.id || randomId(),
     // 实例在 versions/ 下的文件夹名，与实例名同步；空串表示还是旧的 instances/<id> 布局。
@@ -455,6 +457,11 @@ export function normalizeInstance(input = {}, settings = getSettings()) {
     autoConnect: input.autoConnect === true,
     checkFiles: input.checkFiles !== false,
     installing: input.installing === true,
+    pendingPack: pending && /^[a-f0-9]{64}$/.test(pending.fingerprint) ? {
+      fingerprint: pending.fingerprint,
+      file: typeof pending.file === 'string' && path.isAbsolute(pending.file) ? pending.file : '',
+      origin: pending.origin || null
+    } : null,
     notes: String(input.notes || ''),
     icon: String(input.icon || 'cube'),
     installedAt: Number(input.installedAt) || 0
@@ -475,8 +482,14 @@ export function hasVersionJson(inst) {
 }
 
 /** A local instance is only "installed" after the install job writes its marker. */
+export function isPackIncomplete(inst) {
+  // 旧版保留的受限整合包只有一份缺失清单，没有来源记录。
+  return Boolean(inst?.pendingPack || (inst && !inst.external && !inst.installedAt &&
+    fs.existsSync(path.join(instancePaths(inst).gameDir, PACK_MISSING_FILES))))
+}
+
 export function isInstalled(inst) {
-  if (!inst) return false
+  if (!inst || inst.installing || isPackIncomplete(inst)) return false
   if (!hasVersionJson(inst)) return false
   if (inst.external) return true
   if (Number(inst.installedAt) > 0) return true
@@ -489,9 +502,11 @@ export function isInstalled(inst) {
 export function publicInstance(inst) {
   const p = instancePaths(inst)
   const installed = isInstalled(inst)
+  const { pendingPack, ...fields } = inst
   const result = {
-    ...inst,
+    ...fields,
     installed,
+    packIncomplete: isPackIncomplete(inst),
     paths: {
       baseDir: p.baseDir,
       gameDir: p.gameDir,

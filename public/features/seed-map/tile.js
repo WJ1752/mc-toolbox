@@ -93,7 +93,7 @@ function mapView(initial = {}) {
     const x = Math.floor(centerX / n) * n - SIDE / 2 * n
     const z = Math.floor(centerZ / n) * n - SIDE / 2 * n
     nextRequest = { id, params: { seed: seed.value, version: version.value, dimension: dimension.value,
-      x, z, y, step: n, width: SIDE, height: SIDE, structure: structure.value } }
+      x, z, centerX, centerZ, y, step: n, width: SIDE, height: SIDE, structure: structure.value } }
     slime.disabled = dimension.value !== 'overworld' || n > 4
     hint.textContent = slime.disabled ? '放大到主世界 4 格 / 像素可显示史莱姆区块。' : '绿色斜线标记史莱姆区块。'
     status.textContent = '正在本机计算种子地图…'
@@ -158,8 +158,9 @@ function mapView(initial = {}) {
     render()
   }
   function stopSearch() {
-    searchWorker?.terminate()
+    const active = searchWorker
     searchWorker = null
+    active?.terminate()
     cancelSearch.hidden = true
     nearestBiome.disabled = !map || !biome.options.length
   }
@@ -169,12 +170,13 @@ function mapView(initial = {}) {
     const target = biome.selectedOptions[0].textContent
     const range = `半径 ${radius} 格、每 ${spacing} 格采样，可能遗漏狭窄群系。`
     try {
-      const query = { ...params, x: Number(cx.value), z: Number(cz.value), step: spacing, radius, biomeId: Number(biome.value) }
-      searchWorker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' })
+      const query = { ...params, x: params.centerX, z: params.centerZ, step: spacing, radius, biomeId: Number(biome.value) }
+      const active = searchWorker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' })
       nearestBiome.disabled = true
       cancelSearch.hidden = false
       searchStatus.textContent = '正在查找' + target + '。' + range
-      searchWorker.onmessage = ({ data }) => {
+      active.onmessage = ({ data }) => {
+        if (searchWorker !== active || closed) return
         stopSearch()
         if (data.error) { searchStatus.textContent = data.error; return }
         if (!data.point) { searchStatus.textContent = '未找到' + target + '。' + range; return }
@@ -182,13 +184,16 @@ function mapView(initial = {}) {
         jump(data.point)
         searchStatus.textContent = `${target} · X ${data.point.x} · Z ${data.point.z}。${range}`
       }
-      searchWorker.onerror = () => { stopSearch(); searchStatus.textContent = '本地查找失败，请重试。' }
-      searchWorker.postMessage({ search: true, params: query })
+      active.onerror = () => {
+        if (searchWorker !== active || closed) return
+        stopSearch(); searchStatus.textContent = '本地查找失败，请重试。'
+      }
+      active.postMessage({ search: true, params: query })
     } catch (error) { stopSearch(); searchStatus.textContent = error.message }
   }
   function move(dx, dz) {
     if (!map) return
-    jump({ x: Number(cx.value) + Math.round(dx * params.step), z: Number(cz.value) + Math.round(dz * params.step) })
+    jump({ x: params.centerX + Math.round(dx * params.step), z: params.centerZ + Math.round(dz * params.step) })
   }
   function zoom(delta) {
     const i = STEPS.indexOf(Number(step.value))
@@ -213,6 +218,14 @@ function mapView(initial = {}) {
   for (const control of [dimension, version, step, structure]) control.onchange = () => {
     if (control === version || control === dimension) updateStructures()
     render()
+  }
+  for (const control of [seed, cx, cz, cy]) control.oninput = () => {
+    ++requestId
+    nextRequest = null
+    stopSearch()
+    clearMap()
+    searchStatus.textContent = ''
+    if (catalog) status.textContent = '参数已修改，点击「生成地图」更新。'
   }
   grid.onchange = slime.onchange = draw
   biome.onchange = () => { stopSearch(); searchStatus.textContent = '' }
@@ -244,7 +257,7 @@ function mapView(initial = {}) {
           nearestBiome.disabled = !biome.options.length; nearestStructure.disabled = !map.structures.length
           grid.disabled = params.step > 16
           status.textContent = `${SIDE * params.step} × ${SIDE * params.step} 格 · ${ids.length} 种群系 · ${map.structures.length} 处结构`
-          locate(Number(cx.value), Number(cz.value))
+          locate(params.centerX, params.centerZ)
         }
       }
       dispatch()

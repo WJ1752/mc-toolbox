@@ -1,6 +1,6 @@
 // 社区资源下载 — Modrinth / CurseForge 搜索、详情与下载队列
 import { h, clear, fmtBytes, fmtAgo } from '/js/core/dom.js'
-import { jobProgress, jobMetaText, jobBytesText, jobElapsedText, jobStatusLabel } from '/js/core/jobs.js'
+import { isActiveJob, jobProgress, jobMetaText, jobBytesText, jobElapsedText, jobStatusLabel } from '/js/core/jobs.js'
 import { api } from '/js/core/api.js'
 import { openModal } from '/js/core/modal.js'
 import { toast } from '/js/core/toast.js'
@@ -268,6 +268,22 @@ function renderCards(host, items, onOpen) {
 
 /* ---------------- 下载任务队列 ---------------- */
 
+function searchParams(st, query, { gameVersion, loader }) {
+  const params = new URLSearchParams({
+    source: st.source, query, sort: st.sort, limit: String(st.limit), offset: String(st.offset),
+    gameVersion: gameVersion || 'all', loader: loader || 'none'
+  })
+  if (st.type) params.set('type', st.type)
+  return params
+}
+
+function versionParams(item, { gameVersion, loader }) {
+  return new URLSearchParams({
+    source: item.source || '', id: item.id, gameVersion: gameVersion || 'all',
+    loader: loader || 'none', withMeta: '1'
+  })
+}
+
 function createJobBoard({ limit = 8, height = 228, holder = null, onDispose = null } = {}) {
   const list = h('div', { class: 'job-list scroll-y', style: { maxHeight: height + 'px' } })
   const emptyEl = h('div', { class: 'muted', style: { fontSize: '11px', padding: '2px 0' } }, '暂无下载任务')
@@ -310,9 +326,9 @@ function createJobBoard({ limit = 8, height = 228, holder = null, onDispose = nu
     r.errEl.textContent = j.error || ''
     r.errEl.title = j.error || ''
     r.errEl.hidden = !j.error
-    const canCancel = j.status === 'running' || j.status === 'queued'
-    r.actBtn.textContent = canCancel ? '取消' : '打开'
-    r.actBtn.title = canCancel ? '取消这个下载任务' : '打开任务目录'
+    const canCancel = isActiveJob(j)
+    r.actBtn.textContent = canCancel ? '取消' : j.canRetry ? '重试' : '打开'
+    r.actBtn.title = canCancel ? '取消这个下载任务' : j.canRetry ? '按原任务参数重试' : '打开任务目录'
   }
 
   function rowFor(j) {
@@ -333,7 +349,8 @@ function createJobBoard({ limit = 8, height = 228, holder = null, onDispose = nu
     actBtn.addEventListener('click', () => {
       const job = r.job
       if (!job) return
-      if (job.status === 'running' || job.status === 'queued') cancelJob(job)
+      if (isActiveJob(job)) cancelJob(job)
+      else if (job.canRetry) retryJob(job, actBtn)
       else openJobDir(job)
     })
     r.row.append(
@@ -416,6 +433,18 @@ function createJobBoard({ limit = 8, height = 228, holder = null, onDispose = nu
     await openPath(job.dir)
   }
 
+  async function retryJob(job, button) {
+    button.disabled = true
+    try {
+      await api.post('/api/community/jobs/retry', { id: job.id })
+      await refresh()
+    } catch (e) {
+      toast('重试失败：' + e.message, 'err')
+    } finally {
+      button.disabled = false
+    }
+  }
+
   function start() {
     if (timer) clearInterval(timer)
     disposed = false
@@ -457,6 +486,7 @@ function openDetail(item, { gameVersion = '', loader = '', onDownloaded = null }
   fileSel.appendChild(h('option', { value: '' }, '加载中…'))
   const dirInput = input({ value: readDir(), mono: true, readonly: true, placeholder: '留空 = 系统下载文件夹', title: '在磁贴内「下载目录」处修改' })
   const errEl = h('div', { class: 'result-bad', style: { display: 'none', fontSize: '11px', overflowWrap: 'anywhere' } })
+  const versionNotice = h('div', { class: 'muted', hidden: true })
 
   const author = item.author || '未知作者'
   const title = item.title || '未命名项目'
@@ -487,6 +517,7 @@ function openDetail(item, { gameVersion = '', loader = '', onDownloaded = null }
     links,
     bodyText,
     h('div', { class: 'hr', style: { margin: '0' } }),
+    versionNotice,
     h('div', { class: 'cd-versions' },
       field('版本', verSel),
       field('文件', fileSel)
@@ -527,9 +558,11 @@ function openDetail(item, { gameVersion = '', loader = '', onDownloaded = null }
       bodyText.textContent = '详情加载失败：' + e.message
     })
 
-  api.get(`/api/community/versions?source=${encodeURIComponent(item.source || '')}&id=${encodeURIComponent(item.id)}&gameVersion=${encodeURIComponent(gameVersion)}&loader=${encodeURIComponent(loader)}`)
+  api.get('/api/community/versions?' + versionParams(item, { gameVersion, loader }))
     .then((result) => {
-      const list = Array.isArray(result) ? result : []
+      const list = Array.isArray(result) ? result : result.items || []
+      versionNotice.textContent = result.gameVersionNotice || ''
+      versionNotice.hidden = !versionNotice.textContent
       versions = list
       clear(verSel)
       if (!list.length) {
@@ -538,7 +571,7 @@ function openDetail(item, { gameVersion = '', loader = '', onDownloaded = null }
         fileSel.appendChild(h('option', { value: '' }, '该文件没有可下载地址'))
         return
       }
-      list.slice(0, 60).forEach((v, i) => {
+      list.forEach((v, i) => {
         verSel.appendChild(h('option', { value: String(i) },
           `${v.name} · ${(v.loaders || []).join('/') || '—'} · ${(v.gameVersions || []).slice(-3).join(', ')}`))
       })
@@ -609,7 +642,6 @@ function buildTile(ctx) {
   const st = {
     source: comm.defaultSource || 'modrinth',
     type: '',
-    query: '',
     gameVersion: comm.defaultGameVersion || '',
     loader: comm.defaultLoader || '',
     sort: 'relevance',
@@ -617,7 +649,7 @@ function buildTile(ctx) {
     limit: Number(comm.pageSize) || 20,
     total: 0,
     items: [],
-    busy: false
+    searchId: 0
   }
 
   if (tileJobs) { tileJobs.stop(); tileJobs = null }
@@ -743,6 +775,7 @@ function buildTile(ctx) {
 
   /* --- 结果区 --- */
   const resultsEl = h('div', { class: 'cd-results' })
+  const noticeEl = h('div', { class: 'muted', hidden: true })
   const pageInfo = h('span', { class: 'info' }, '')
   const prevBtn = btn('上一页', {
     size: 'sm',
@@ -773,43 +806,35 @@ function buildTile(ctx) {
   }
 
   async function search() {
-    if (st.busy) return
-    st.busy = true
+    const id = ++st.searchId
     prevBtn.disabled = true
     nextBtn.disabled = true
-    st.query = searchInput.value.trim()
-    st.gameVersion = version.input.value.trim()
-    st.loader = loaderSel.value
+    const filters = { gameVersion: version.input.value.trim(), loader: loaderSel.value }
+    noticeEl.hidden = true
+    pageInfo.textContent = ''
     clear(resultsEl)
     resultsEl.appendChild(loadingRow('搜索中…'))
     ctx.setBadge('搜索中', 'info')
     try {
-      const params = new URLSearchParams({
-        source: st.source,
-        query: st.query,
-        gameVersion: st.gameVersion,
-        loader: st.loader,
-        limit: String(st.limit),
-        offset: String(st.offset),
-        sort: st.sort
-      })
-      if (st.type) params.set('type', st.type)
+      const params = searchParams(st, searchInput.value.trim(), filters)
       const data = await api.get('/api/community/search?' + params)
+      if (id !== st.searchId || !resultsEl.isConnected) return
       st.items = data.items || []
       st.total = data.total || 0
+      st.offset = data.offset ?? st.offset
+      noticeEl.textContent = data.gameVersionNotice || ''
+      noticeEl.hidden = !noticeEl.textContent
       renderCards(resultsEl, st.items, (it) => openDetail(it, {
-        gameVersion: st.gameVersion,
-        loader: st.loader,
+        ...filters,
         onDownloaded: () => tileJobs && tileJobs.refresh()
       }))
       updatePager()
       ctx.setBadge(`${st.total} 个结果`, '')
     } catch (e) {
+      if (id !== st.searchId || !resultsEl.isConnected) return
       clear(resultsEl)
       resultsEl.appendChild(errorRow(e.message))
       ctx.setBadge('失败', 'bad')
-    } finally {
-      st.busy = false
     }
   }
 
@@ -817,12 +842,12 @@ function buildTile(ctx) {
   const board = createJobBoard({ limit: 8, height: 228, holder: ctx.el })
   tileJobs = board
 
-  const clearJobsBtn = btn('清空记录', {
+  const clearJobsBtn = btn('清理已结束', {
     size: 'sm',
     iconName: 'trash',
     onClick: async () => {
       try {
-        await api.del('/api/community/jobs?scope=community')
+        await api.post('/api/community/jobs/clear-finished', { scope: 'community' })
         await board.refresh()
       } catch (e) {
         toast('清空失败：' + e.message, 'err')
@@ -850,6 +875,7 @@ function buildTile(ctx) {
       browseBtn,
       openDirBtn
     ),
+    noticeEl,
     resultsEl,
     h('div', { class: 'cd-pager', 'data-nocollapse': '' }, prevBtn, pageInfo, nextBtn),
     h('div', { class: 'hr', style: { margin: '2px 0' } }),
@@ -883,7 +909,7 @@ function buildExpanded(container, ctx) {
     limit: 24,
     total: 0,
     items: [],
-    busy: false
+    searchId: 0
   }
 
   const qInput = input({
@@ -941,6 +967,7 @@ function buildExpanded(container, ctx) {
   }
 
   const resultsEl = h('div', { class: 'cd-results', style: { maxHeight: '52vh' } })
+  const noticeEl = h('div', { class: 'muted', hidden: true })
   const pageInfo = h('span', { class: 'info' }, '')
   const prevBtn = btn('上一页', {
     size: 'sm',
@@ -983,12 +1010,12 @@ function buildExpanded(container, ctx) {
     h('div', { class: 'row', style: { gap: '6px' } },
       h('span', { class: 'muted', style: { fontSize: '11px' } }, '下载任务'),
       h('span', { class: 'spacer' }),
-      btn('清空记录', {
+      btn('清理已结束', {
         size: 'xs',
         iconName: 'trash',
         onClick: async () => {
           try {
-            await api.del('/api/community/jobs?scope=community')
+            await api.post('/api/community/jobs/clear-finished', { scope: 'community' })
             await board.refresh()
           } catch (e) {
             toast('清空失败：' + e.message, 'err')
@@ -1016,6 +1043,7 @@ function buildExpanded(container, ctx) {
     jobsStrip,
     h('div', { style: { display: 'flex', gap: '14px', alignItems: 'flex-start', flexWrap: 'wrap' } },
       h('div', { style: { flex: '1 1 480px', minWidth: '0', display: 'flex', flexDirection: 'column', gap: '6px' } },
+        noticeEl,
         resultsEl,
         pager
       ),
@@ -1027,40 +1055,33 @@ function buildExpanded(container, ctx) {
   container.appendChild(root)
 
   async function search() {
-    if (st.busy) return
-    st.busy = true
+    const id = ++st.searchId
     prevBtn.disabled = true
     nextBtn.disabled = true
-    const q = qInput.value.trim()
-    st.gameVersion = version.input.value.trim()
-    st.loader = loaderSel.value
+    const filters = { gameVersion: version.input.value.trim(), loader: loaderSel.value }
+    noticeEl.hidden = true
+    pageInfo.textContent = ''
     clear(resultsEl)
     resultsEl.appendChild(loadingRow('搜索中…'))
     try {
-      const params = new URLSearchParams({
-        source: st.source,
-        query: q,
-        limit: String(st.limit),
-        offset: String(st.offset),
-        sort: st.sort
-      })
-      if (st.gameVersion) params.set('gameVersion', st.gameVersion)
-      if (st.loader) params.set('loader', st.loader)
-      if (st.type) params.set('type', st.type)
+      const params = searchParams(st, qInput.value.trim(), filters)
       const data = await api.get('/api/community/search?' + params)
+      if (id !== st.searchId || !resultsEl.isConnected) return
       st.items = data.items || []
       st.total = data.total || 0
-      renderCards(resultsEl, st.items, showDetail)
+      st.offset = data.offset ?? st.offset
+      noticeEl.textContent = data.gameVersionNotice || ''
+      noticeEl.hidden = !noticeEl.textContent
+      renderCards(resultsEl, st.items, (item) => showDetail(item, filters))
       updatePager()
     } catch (e) {
+      if (id !== st.searchId || !resultsEl.isConnected) return
       clear(resultsEl)
       resultsEl.appendChild(errorRow(e.message))
-    } finally {
-      st.busy = false
     }
   }
 
-  function showDetail(item) {
+  function showDetail(item, filters) {
     clear(detailEl)
     let versions = []
 
@@ -1072,6 +1093,7 @@ function buildExpanded(container, ctx) {
     const dirInput = input({ value: readDir(), mono: true, readonly: true, placeholder: '留空 = 系统下载文件夹', title: '与磁贴内「下载目录」同步，可在磁贴修改' })
     const errEl = h('div', { class: 'result-bad', style: { display: 'none', fontSize: '11px', overflowWrap: 'anywhere' } })
 
+    const versionNotice = h('div', { class: 'muted', hidden: true })
     const dlBtn = btn('下载到本地', { variant: 'primary', iconName: 'download', onClick: () => doDownload() })
 
     detailEl.append(
@@ -1083,6 +1105,7 @@ function buildExpanded(container, ctx) {
             `${author} · ↓${fmtCount(item.downloads)} · ${fmtAgo(Date.parse(item.updated || 0))}`)
         )
       ),
+      versionNotice,
       field('版本', verSel),
       field('文件', fileSel),
       field('下载到（与磁贴内「下载目录」同步）', dirInput),
@@ -1151,9 +1174,11 @@ function buildExpanded(container, ctx) {
       }
     }
 
-    api.get(`/api/community/versions?source=${encodeURIComponent(item.source || '')}&id=${encodeURIComponent(item.id)}&gameVersion=${encodeURIComponent(st.gameVersion)}&loader=${encodeURIComponent(st.loader)}`)
+    api.get('/api/community/versions?' + versionParams(item, filters))
       .then((result) => {
-        const list = Array.isArray(result) ? result : []
+        const list = Array.isArray(result) ? result : result.items || []
+        versionNotice.textContent = result.gameVersionNotice || ''
+        versionNotice.hidden = !versionNotice.textContent
         versions = list
         clear(verSel)
         if (!list.length) {
@@ -1162,7 +1187,7 @@ function buildExpanded(container, ctx) {
           fileSel.appendChild(h('option', { value: '' }, '该文件没有可下载地址'))
           return
         }
-        list.slice(0, 60).forEach((v, i) => {
+        list.forEach((v, i) => {
           verSel.appendChild(h('option', { value: String(i) },
             `${v.name} · ${(v.loaders || []).join('/') || '—'} · ${(v.gameVersions || []).slice(-3).join(', ')}`))
         })

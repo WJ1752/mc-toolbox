@@ -170,6 +170,10 @@ try {
   assert(cur.value.Data.Version.Name === '1.20.1', '未触碰字段 Version 完好')
   assert(cur.value.Data.Player.Inventory.length === 2, '未触碰字段 Inventory 完好')
 
+  fs.writeFileSync(path.join(WORLD, 'playerdata', 'no-max-health.dat'), write({ name: '', value: { Health: num.float(12) } }))
+  const partial = await fetch(base + '/api/saveeditor/player', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ world: WORLD, player: 'no-max-health.dat', edits: { Health: 13, maxHealth: 20 } }) }).then(J)
+  assert(partial.ok && partial.applied.join(',') === 'Health', '缺少生命上限属性时仍可保存其他玩家字段')
+
   console.log('\n✓✓ 存档编辑器端到端测试全部通过')
 } catch (e) {
   console.error('\n✗ 测试失败:', e.message)

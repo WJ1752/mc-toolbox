@@ -5,10 +5,12 @@ import { promisify } from 'node:util'
 import { readZipIndex } from './pack-converter.js'
 import { detectPackRuntime } from './pack-runtime.js'
 import { probeJava, requiredJava, resolveJava } from './server-launch.js'
+import { isMinecraftVersion } from './launcher/version-detect.js'
 import { recommendPackMemory } from '../../public/js/core/pack-preview.js'
 
 const inflate = promisify(zlib.inflateRaw)
 const exists = async file => (await fs.stat(file).catch(() => null))?.isFile()
+const releaseFromName = /(?:^|[^\d])((?:1|[2-9]\d)\.\d+(?:\.\d+)?(?:-(?:(?:pre|rc)\d+|snapshot-\d+))?)(?=[^\d]|$)/i
 export function splitArguments(text) {
   if (typeof text !== 'string' || text.length > 16000 || /[\r\n\0]/.test(text)) throw new Error('启动参数必须为单行文本，最多 16000 字符')
   const args = []
@@ -50,7 +52,10 @@ export async function inspectCore(file) {
   if (!/^Main-Class:\s*\S+/im.test(manifest)) return null
   if (/installer/i.test(name) || /Main-Class:.*(?:installer|installertools)/i.test(manifest)) return null
   let mc = '', loader = 'vanilla', loaderVersion = ''
-  try { const v = JSON.parse(info['version.json']); mc = v.id || v.name || '' } catch {}
+  try {
+    const v = JSON.parse(info['version.json'])
+    mc = [v.id, v.name].find(isMinecraftVersion) || ''
+  } catch {}
   const forge = /^forge-(1\.\d+(?:\.\d+)?)-(\d+(?:\.\d+)+(?:-1\.\d+(?:\.\d+)?)?)/i.exec(name)
   if (/cleanroom/i.test(name + manifest)) { mc = '1.12.2'; loader = 'cleanroom'; loaderVersion = /cleanroom-(.+)\.jar$/i.exec(name)?.[1] || '' }
   else if (forge) { mc = forge[1]; loader = 'forge'; loaderVersion = forge[2] }
@@ -58,7 +63,11 @@ export async function inspectCore(file) {
   else if (/quilt/i.test(name + manifest)) loader = 'quilt'
   else if (/neoforge/i.test(name + manifest)) loader = 'neoforge'
   else if (/paper|purpur|spigot|craftbukkit/i.test(name + manifest)) loader = /purpur/i.test(name + manifest) ? 'purpur' : /paper/i.test(name + manifest) ? 'paper' : 'spigot'
-  if (!/^1\.\d+(?:\.\d+)?$/.test(mc)) mc = /(?:^|[^\d])(1\.\d+(?:\.\d+)?)(?=[^\d]|$)/.exec(name)?.[1] || /(?:Minecraft-Version:|MC:|minecraftVersion=|version=)\s*(1\.\d+(?:\.\d+)?)/i.exec(manifest + '\n' + (info['patch.properties'] || ''))?.[1] || ''
+  if (!mc) {
+    const metadata = /(?:Minecraft-Version:|MC:|minecraftVersion=|version=)\s*([^\s]+)/i.exec(manifest + '\n' + (info['patch.properties'] || ''))?.[1]
+    const named = runtimeFromCoreName(name)?.mc || /(?:^|[^\d])(1\.\d+(?:\.\d+)?)(?=[^\d]|$)/.exec(name)?.[1]
+    mc = [metadata, named].find(isMinecraftVersion) || ''
+  }
   return { mc, loader, loaderVersion }
 }
 
@@ -69,13 +78,14 @@ function runtimeFromCoreName(name) {
   if (forge) return { mc: forge[1], loader: 'forge', loaderVersion: forge[2] }
   const neo = /(?:^|[\\/])neoforge-(\d+(?:\.\d+)+)(?:-server)?\.jar$/i.exec(name)
   if (neo) return { mc: '', loader: 'neoforge', loaderVersion: neo[1] }
-  const mc = /(?:^|[\\/])(?:minecraft_server|server)[._-](1\.\d+(?:\.\d+)?)(?:\.jar)?$/i.exec(name)
-  if (mc) return { mc: mc[1], loader: 'vanilla', loaderVersion: '' }
+  const release = releaseFromName.exec(path.basename(name))?.[1]
+  const mc = isMinecraftVersion(release) ? release : ''
+  if (mc && /^(?:minecraft_server|server)[._-]/i.test(path.basename(name))) return { mc, loader: 'vanilla', loaderVersion: '' }
   if (/fabric/i.test(name)) return { mc: '', loader: 'fabric', loaderVersion: '' }
   if (/quilt/i.test(name)) return { mc: '', loader: 'quilt', loaderVersion: '' }
-  if (/purpur/i.test(name)) return { mc: /1\.\d+(?:\.\d+)?/.exec(name)?.[0] || '', loader: 'purpur', loaderVersion: '' }
-  if (/paper/i.test(name)) return { mc: /1\.\d+(?:\.\d+)?/.exec(name)?.[0] || '', loader: 'paper', loaderVersion: '' }
-  if (/spigot|craftbukkit/i.test(name)) return { mc: /1\.\d+(?:\.\d+)?/.exec(name)?.[0] || '', loader: 'spigot', loaderVersion: '' }
+  if (/purpur/i.test(name)) return { mc, loader: 'purpur', loaderVersion: '' }
+  if (/paper/i.test(name)) return { mc, loader: 'paper', loaderVersion: '' }
+  if (/spigot|craftbukkit/i.test(name)) return { mc, loader: 'spigot', loaderVersion: '' }
   return null
 }
 
@@ -104,8 +114,11 @@ async function plansAt(root) {
       const rel = 'libraries/' + prefix + '/' + version + '/' + (process.platform === 'win32' ? 'win_args.txt' : 'unix_args.txt')
       if (!(await exists(path.join(root, rel)))) continue
       const text = await fs.readFile(path.join(root, rel), 'utf8')
-      const mc = /--fml\.mcVersion\s+(1\.\d+(?:\.\d+)?)/.exec(text)?.[1] || /^(1\.\d+(?:\.\d+)?)-/.exec(version)?.[1] || ''
-      const loaderVersion = /--fml\.(?:forgeVersion|neoForgeVersion)\s+([^\s]+)/.exec(text)?.[1] || version.replace(/^1\.\d+(?:\.\d+)?-/, '')
+      const declaredMc = /--fml\.mcVersion\s+["']?([^\s"']+)/.exec(text)?.[1]
+      const directoryMc = loader === 'forge' ? releaseFromName.exec(version)?.[1] : ''
+      const mc = [declaredMc, directoryMc].find(isMinecraftVersion) || ''
+      const loaderVersion = /--fml\.(?:forgeVersion|neoForgeVersion)\s+([^\s]+)/.exec(text)?.[1]
+        || (mc && version.startsWith(mc + '-') ? version.slice(mc.length + 1) : version)
       let jvm = []
       if (await exists(path.join(root, 'user_jvm_args.txt'))) {
         const lines = (await fs.readFile(path.join(root, 'user_jvm_args.txt'), 'utf8')).split(/\r?\n/).filter(line => !/^\s*#/.test(line)).join(' ')

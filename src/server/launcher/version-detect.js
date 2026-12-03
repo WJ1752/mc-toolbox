@@ -7,15 +7,10 @@
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
+import { isMinecraftVersion } from '../../../public/js/core/mc-version.js'
+export { isMinecraftVersion }
 
-// 与前端 public/js/launcher/version-picker.js 保持完全一致。
-const VERSION_RE = /^(?:\d+\.\d+(?:\.\d+)?(?:-(?:pre|rc)\d+)?|\d{2}w\d{2}[a-z])$/i
 const MAX_INHERIT_DEPTH = 12
-
-/** 是否为合法的 Minecraft 版本号（1.20.1 / 1.21 / 26.3 / 1.20.1-pre1 / 24w14a）。 */
-export function isMinecraftVersion(value) {
-  return VERSION_RE.test(String(value ?? '').trim())
-}
 
 /** 版本目录内是否包含非法路径片段（防止 ../ 读取到版本目录之外）。 */
 function safeVersionId(value) {

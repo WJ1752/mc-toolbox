@@ -34,7 +34,8 @@ test('Prism / MultiMC 扫描、预估、重建和取消', async (t) => {
     throw new Error('未预期的联网请求：' + url)
   })
   const { registerPrismMigrationApi } = await import('../src/server/launcher/prism-migration.js')
-  const { getJob, cancelJob } = await import('../src/server/launcher/install.js')
+  const { getJob, cancelJob, startPackInstall } = await import('../src/server/launcher/install.js')
+  const { findInstance, instancePaths } = await import('../src/server/launcher/state.js')
   const { store } = await import('../src/server/store.js')
   const state = { layoutVersion: 2, settings: { root, source: 'official' }, instances: [] }
   t.mock.method(store, 'get', (name, fallback) => name === 'launcher' ? state : fallback)
@@ -124,5 +125,38 @@ test('Prism / MultiMC 扫描、预估、重建和取消', async (t) => {
     await assert.rejects(fs.stat(failed.instance.paths.gameDir), { code: 'ENOENT' })
     assert.equal(state.instances.length, 2)
     assert.equal(await fs.readFile(path.join(game, 'saves', 'world', 'level.dat'), 'utf8'), 'save')
+  })
+  await t.test('MultiMC ZIP 本地和上传安装复用运行环境，复制游戏内容', async () => {
+    for (const uploaded of [false, true]) {
+      const folder = path.join(temp, uploaded ? 'upload' : 'archives')
+      await fs.mkdir(folder)
+      const archive = path.join(folder, 'multimc.zip')
+      const prefix = uploaded ? 'Wrapped instance/' : ''
+      const gamePrefix = prefix + (uploaded ? 'minecraft/' : '.minecraft/')
+      await fs.writeFile(archive, makeZip([
+        [prefix + 'mmc-pack.json', JSON.stringify({ formatVersion: 1, components: [
+          ...vanilla, { uid: 'net.fabricmc.fabric-loader', version: loaderVersion }
+        ] })],
+        [prefix + 'instance.cfg', 'name=MultiMC fixture\n'],
+        [gamePrefix + 'mods/fixture.jar', 'embedded mod'],
+        [gamePrefix + 'config/fixture.cfg', 'fixture configuration'],
+        [gamePrefix + 'options.txt', existingOptions],
+        [gamePrefix + 'logs/latest.log', 'old log'],
+        [gamePrefix + 'runtime/bin/java', 'old runtime']
+      ]))
+      const { job } = startPackInstall({ source: archive, uploaded })
+      const result = await wait(job.id)
+      assert.equal(result.status, 'done', result.error)
+      const instance = findInstance(result.instanceId)
+      assert.equal(instance.loaderVersion, loaderVersion)
+      assert.equal(instance.pendingPack, null)
+      const installed = instancePaths(instance).gameDir
+      assert.equal(await fs.readFile(path.join(installed, 'mods', 'fixture.jar'), 'utf8'), 'embedded mod')
+      assert.equal(await fs.readFile(path.join(installed, 'config', 'fixture.cfg'), 'utf8'), 'fixture configuration')
+      assert.deepEqual(await fs.readFile(path.join(installed, 'options.txt')), existingOptions)
+      await assert.rejects(fs.stat(path.join(installed, 'logs', 'latest.log')), { code: 'ENOENT' })
+      await assert.rejects(fs.stat(path.join(installed, 'runtime')), { code: 'ENOENT' })
+      if (!uploaded) assert((await fs.stat(archive)).isFile())
+    }
   })
 })

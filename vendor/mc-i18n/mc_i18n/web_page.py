@@ -283,6 +283,7 @@ td input.txt{width:100%}
       <div class="btns">
         <button class="btn" onclick="event.stopPropagation(); openBrowse()">选择整合包目录…</button>
         <button class="btn ghost" onclick="event.stopPropagation(); doScan(false, true)">重新扫描</button>
+        <button class="btn danger" id="btn-stop-scan" style="display:none" onclick="event.stopPropagation(); stopTranslate()">停止扫描</button>
       </div>
       <input type="file" id="drop-input" multiple onchange="dropFiles(this.files)">
     </div>
@@ -1001,6 +1002,8 @@ function renderEta(job){
   } else elEl.style.display = "none";
 }
 function renderJob(job){
+  state.activeJobId = job?.status === "running" ? job.id : null;
+  $("btn-stop-scan").style.display = job?.status === "running" && job.kind === "scan" ? "" : "none";
   const pill = $("job-pill");
   if (!job || job.status!=="running"){ pill.style.display="none"; }
   else{
@@ -1012,7 +1015,7 @@ function renderJob(job){
   if (job && job.status!=="running" && state.lastJobDone !== job.id){
     state.lastJobDone = job.id;
     if (job.status==="done"){
-      toast(job.summary && job.summary.cancelled
+      toast(job.kind === "translate" && job.summary?.cancelled && job.summary.entries_translated
             ? "已手动停止：已翻译的部分照常导出；重新点「开始翻译」会自动续翻（缓存命中，不再花配额）"
             : job.message, "");
       const s = job.summary || {};
@@ -1033,7 +1036,8 @@ function renderJob(job){
       if (job.kind==="quests") alertLog(job, false);
       if (job.kind==="scan" && job.id===state.scanJobId){
         state.scanJobId = null;
-        applyScanResult(s);       // v0.3.3：扫描结果渲染进工作台
+        if (s.cancelled) $("home-pack-hint").textContent = "扫描已停止";
+        else applyScanResult(s);
       }                           //（完成提示由上方通用 toast 显示 job.message）
     } else if (job.status==="error"){
       toast(job.message, "err");
@@ -1083,8 +1087,9 @@ function renderJob(job){
 }
 
 async function stopTranslate(){
+  if (!state.activeJobId) return;
   try{
-    const d = await api("/api/cancel", {});
+    const d = await api("/api/cancel", {id: state.activeJobId});
     toast(d.message || "停止请求已发出", "");
   }catch(e){ toast(e.message || e, "err"); }
 }

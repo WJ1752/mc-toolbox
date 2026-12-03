@@ -4,14 +4,10 @@ import { h, clear, fmtAgo, fmtBytes } from '../core/dom.js'
 import { icon } from '../ui/icons.js'
 import { input } from '../ui/kit.js'
 import { loaderInfo } from './ui.js'
+import { isMinecraftVersion } from '../core/mc-version.js'
+export { isMinecraftVersion }
 
-const VERSION_RE = /^(?:\d+\.\d+(?:\.\d+)?(?:-(?:pre|rc)\d+)?|\d{2}w\d{2}[a-z])$/i
-const SNAPSHOT_RE = /^\d{2}w\d{2}[a-z]$/i
-
-/** 是否为合法的 Minecraft 版本号（1.20.1 / 1.21 / 26.3 / 1.20.1-pre1 / 24w14a）。 */
-export function isMinecraftVersion(value) {
-  return VERSION_RE.test(String(value || '').trim())
-}
+const SNAPSHOT_RE = /^(?:\d{2}w\d{2}[a-z]|\d+\.\d+(?:\.\d+)?-snapshot-\d+)$/i
 
 /** 版本号比较（新 → 旧），用于版本列表排序。 */
 export function compareVersionsDesc(a, b) {

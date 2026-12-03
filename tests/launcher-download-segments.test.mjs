@@ -90,7 +90,7 @@ test.beforeEach(() => {
 test('下载诊断记录 429 切源、CDN 与冷却，签名链接不进入诊断', async () => {
   const mirror = http.createServer((req, res) => {
     if (req.url.startsWith('/redirect')) res.writeHead(302, { Location: base + '/full?signature=secret' })
-    else res.writeHead(429)
+    else res.writeHead(429, { 'Retry-After': '1' })
     res.end()
   })
   await new Promise((resolve) => mirror.listen(0, '127.0.0.1', resolve))
@@ -133,6 +133,7 @@ test('支持 Range：6 MB 文件用 4 条连接分段下载，内容与哈希一
   assert.deepEqual(await fs.readFile(target), body)
   // 至少有一个真正的分段请求（起点不是 0），说明不是退化成单连接。
   assert.ok(requests.some((item) => /^bytes=(?!0-)/.test(item.range)), '应发出分段请求')
+  assert.ok(requests.every((item) => item.range !== 'bytes=0-0'), '已知大小时以首个实际分段探测')
   assert.ok(seen.length > 4, '分段下载应持续上报进度')
   for (let i = 1; i < seen.length; i++) assert.ok(seen[i] >= seen[i - 1], '进度不能回退')
   assert.equal(seen.at(-1), SIZE)
@@ -147,7 +148,8 @@ test('不支持 Range：自动退化为单连接，文件仍然正确', async ()
   })
   assert.equal(result.size, SIZE)
   assert.deepEqual(await fs.readFile(target), body)
-  assert.equal(requests.filter((item) => /^bytes=(?!0-0)/.test(item.range)).length, 0)
+  assert.equal(requests.length, 1, '直接使用服务端返回的完整响应')
+  assert.match(requests[0].range, /^bytes=0-/)
 })
 
 test('服务器只对 0-0 返回 206：分段失败后回退单连接，不留下半成品', async () => {
@@ -224,10 +226,13 @@ test('主动取消会清理已完成的块和任务半成品', async () => {
 
 test('429 限流：分段请求被拒绝时自动降为单连接，文件仍然下完', async () => {
   let ranged429 = 0
+  let rateLimitedAt = 0
+  let retriedAt = 0
   const limited = http.createServer((req, res) => {
     const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || '')
     if (range && !(range[1] === '0' && range[2] === '0')) {
       ranged429++
+      rateLimitedAt ||= Date.now()
       res.writeHead(429, { 'Retry-After': '1' })
       res.end('slow down')
       return
@@ -241,6 +246,7 @@ test('429 限流：分段请求被拒绝时自动降为单连接，文件仍然�
       res.end(body.subarray(0, 1))
       return
     }
+    retriedAt = Date.now()
     res.writeHead(200, { 'Content-Length': String(SIZE) })
     res.end(body)
   })
@@ -256,6 +262,7 @@ test('429 限流：分段请求被拒绝时自动降为单连接，文件仍然�
     assert.equal(result.size, SIZE)
     assert.deepEqual(await fs.readFile(target), body)
     assert.ok(ranged429 > 0, '应确实触发过限流')
+    assert.ok(retriedAt - rateLimitedAt >= 1000, '遵守服务器 Retry-After')
   } finally {
     limited.closeAllConnections?.()
     await new Promise((resolve) => limited.close(resolve))

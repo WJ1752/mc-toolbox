@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { instancePaths, MOD_UPDATE_DIR } from './state.js'
 import { isProcessAlive } from './running-processes.js'
 import { resolveModPath } from './mod-dedupe.js'
-import { sha1File } from './download.js'
+import { runPoolAdaptive, sha1File } from './download.js'
 import { invalidateModUpdates } from './updates.js'
 
 const active = new Set()
@@ -209,7 +209,7 @@ export function getModUpdateBackup(inst, { verify = false, includeHashes = false
   })
 }
 
-export function applyModUpdate(inst, items, { download, signal, onCommit } = {}) {
+export function applyModUpdate(inst, items, { download, signal, onCommit, concurrency = 1 } = {}) {
   return withDirectory(inst, async (ctx, state) => {
     const batch = { id: randomUUID(), createdAt: Date.now(), items: [] }
     for (const item of items) {
@@ -230,10 +230,9 @@ export function applyModUpdate(inst, items, { download, signal, onCommit } = {})
     const dir = path.join(ctx.dir, batch.id)
     try {
       await fs.mkdir(dir)
-      for (const [i, item] of items.entries()) {
-        signal?.throwIfAborted()
-        await download(item, path.join(dir, i + '.new'), i)
-      }
+      await runPoolAdaptive(items, (item, index, downloadSignal) => (
+        download(item, path.join(dir, index + '.new'), index, downloadSignal)
+      ), { start: concurrency, max: concurrency, signal })
       // 下载可能很慢。重新检查原件，避免覆盖期间由用户手动换入的版本。
       for (const item of batch.items) await checkOriginal(ctx, item)
       signal?.throwIfAborted()

@@ -5,6 +5,7 @@ import { inflateRaw } from 'node:zlib'
 import { promisify } from 'node:util'
 import { readPackMetadata, recommendPackMemory } from '../../public/js/core/pack-preview.js'
 import { detectPackRuntime, detectRuntimeRecords } from './pack-runtime.js'
+import { toolboxPackIndex } from './pack-manifest.js'
 
 const inflate = promisify(inflateRaw)
 async function completeRuntime(runtime) {
@@ -21,7 +22,10 @@ function includeManifest(summary, records) {
     try {
       const manifest = JSON.parse(record.text)
       if (manifest.manifestType === 'minecraftModpack') declared += manifest.files?.length || 0
-      else if (manifest.game === 'minecraft') declared += (manifest.files || []).filter(f => f.path?.startsWith('mods/')).length
+      else if (manifest.game === 'minecraft' || manifest.manifestType === 'mc-toolbox') {
+        const index = manifest.manifestType === 'mc-toolbox' ? toolboxPackIndex(manifest).index : manifest
+        declared += (index.files || []).filter(f => f?.env?.server !== 'unsupported' && f?.path?.startsWith('mods/')).length
+      }
     } catch {}
   }
   return { ...summary, modCount: (Number(summary?.modCount) || 0) + declared }

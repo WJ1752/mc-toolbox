@@ -49,8 +49,11 @@ function locAt(buf, idx) {
 }
 
 function readRegionHeader(file) {
-  const buf = fs.readFileSync(file)
-  if (buf.length < 2 * SECTOR) throw new Error('区域文件损坏（小于 8KB）')
+  const buf = Buffer.alloc(2 * SECTOR)
+  const fd = fs.openSync(file, 'r')
+  try {
+    if (fs.readSync(fd, buf, 0, buf.length, 0) !== buf.length) throw new Error('区域文件损坏（小于 8KB）')
+  } finally { fs.closeSync(fd) }
   const exists = new Array(1024)
   for (let i = 0; i < 1024; i++) {
     const { offset, count } = locAt(buf, i)
@@ -62,11 +65,7 @@ function readRegionHeader(file) {
 // 区块存在位图（32×32，索引 = cz*32+cx）
 export function regionBitmap(worldPath, fileName) {
   const { exists } = readRegionHeader(resolveRegionFile(worldPath, fileName))
-  const bitmap = []
-  for (let cz = 0; cz < 32; cz++) {
-    for (let cx = 0; cx < 32; cx++) bitmap.push(exists[cz * 32 + cx])
-  }
-  return { bitmap }
+  return { bitmap: exists }
 }
 
 function rawChunkPayload(headerBuf, file, cx, cz) {
@@ -108,28 +107,23 @@ function paletteName(entry) {
   return entry && typeof entry.Name === 'string' ? entry.Name : AIR
 }
 
-function isModern(root) {
-  // 1.18+ 顶层 sections 元素带 block_states；1.17- 直接在 section 上有 Palette
-  const sections = root.value.sections
-  if (!Array.isArray(sections) || !sections.length) return true
-  for (const s of sections) {
-    if (s && typeof s === 'object' && ('block_states' in s || 'Palette' in s)) return !('Palette' in s)
-  }
-  return true
-}
-
-function dataVersionOf(root) {
-  const dv = root.value.DataVersion
-  return dv instanceof NbtNum ? dv.value : (typeof dv === 'number' ? dv : null)
+function chunkLayout(root) {
+  const legacy = root.value.Level && typeof root.value.Level === 'object'
+  const data = legacy ? root.value.Level : root.value
+  const sectionsKey = legacy ? 'Sections' : 'sections'
+  const sections = Array.isArray(data[sectionsKey]) ? data[sectionsKey] : []
+  const modern = !legacy && !sections.some(sec => sec && Object.hasOwn(sec, 'Palette'))
+  const version = root.value.DataVersion ?? data.DataVersion
+  const dv = version instanceof NbtNum ? version.value : (typeof version === 'number' ? version : null)
+  if (dv != null && dv < NON_STRADDLE_DATA_VERSION) throw new Error('不支持 1.16 之前的区块数据打包格式（DataVersion ' + dv + '）')
+  return { data, sectionsKey, sections, modern, dv }
 }
 
 // 读取一个区块：返回 16×16 俯视图数据（每列顶层非空气方块）+ 基本信息
 export function readChunkDetail(worldPath, fileName, cx, cz) {
   const file = resolveRegionFile(worldPath, fileName)
   const root = readChunkNbt(file, cx, cz)
-  const modern = isModern(root)
-  const dv = dataVersionOf(root)
-  const sections = Array.isArray(root.value.sections) ? root.value.sections : []
+  const { data: chunk, sections, modern, dv } = chunkLayout(root)
 
   // 每列自上而下找第一个非空气
   const top = new Array(256).fill(null)
@@ -140,7 +134,7 @@ export function readChunkDetail(worldPath, fileName, cx, cz) {
     const names = palette.map(paletteName)
     const onlyAir = names.every((n) => n === AIR)
     if (onlyAir && !data) continue
-    const indices = decodeIndices(data, names.length, dv)
+    const indices = decodeIndices(data, names.length)
     const secY = numOf(sec.Y)
     for (let x = 0; x < 16; x++) {
       for (let z = 0; z < 16; z++) {
@@ -164,7 +158,7 @@ export function readChunkDetail(worldPath, fileName, cx, cz) {
   return {
     cx, cz,
     dataVersion: dv,
-    status: typeof root.value.Status === 'string' ? root.value.Status : (root.value.Status && root.value.Status.value) || '',
+    status: typeof chunk.Status === 'string' ? chunk.Status : chunk.Status?.value || '',
     top: top.map((t, col) => t || { x: col % 16, z: Math.floor(col / 16), y: null, name: AIR }),
     summary
   }
@@ -197,10 +191,9 @@ function resolveRegionFile(worldPath, fileName) {
 
 function bitsFor(paletteLen) { return Math.max(4, Math.ceil(Math.log2(Math.max(2, paletteLen)))) }
 
-function decodeIndices(data, paletteLen, dv) {
+function decodeIndices(data, paletteLen) {
   const indices = new Int32Array(4096)
   if (!data || (data instanceof BigInt64Array && data.length === 0)) return indices // 全 0（单元素调色板）
-  if (dv != null && dv < NON_STRADDLE_DATA_VERSION) throw new Error('不支持 1.16 之前的区块数据打包格式（DataVersion ' + dv + '）')
   const bits = bitsFor(paletteLen)
   const perLong = Math.floor(64 / bits)
   const mask = (1n << BigInt(bits)) - 1n
@@ -227,15 +220,15 @@ function encodeIndices(indices, paletteLen) {
 
 // ---------------- 替换方块 ----------------
 
-function sectionIndices(sec, modern, dv) {
+function sectionIndices(sec, modern) {
   const { palette, data } = sectionKey(sec, modern)
   if (!Array.isArray(palette) || !palette.length) return null
-  return { palette, indices: decodeIndices(data, palette.length, dv) }
+  return { palette, indices: decodeIndices(data, palette.length) }
 }
 
 function writeSectionBack(sec, modern, palette, indices) {
   const container = modern ? (sec.block_states ||= {}) : sec
-  container.palette = palette
+  container[modern ? 'palette' : 'Palette'] = palette
   // 索引数组按「当前调色板长度」的位宽重新编码（调色板扩容导致位宽提升也自动正确）
   const dataKey = modern ? 'data' : 'BlockStates'
   container[dataKey] = indices.some((x) => x !== 0)
@@ -246,17 +239,15 @@ function writeSectionBack(sec, modern, palette, indices) {
 // 单区块替换：把 palette 中名字为 from 的条目替换为 to；opts.backup=false 跳过备份（批量时由调用方备份一次）
 export function replaceInChunk(worldPath, fileName, cx, cz, from, to, { backup = true } = {}) {
   const file = resolveRegionFile(worldPath, fileName)
-  if (backup) backupMca(file)
   const root = readChunkNbt(file, cx, cz)
-  const modern = isModern(root)
-  const dv = dataVersionOf(root)
-  const sections = Array.isArray(root.value.sections) ? root.value.sections : []
+  const { sections, modern } = chunkLayout(root)
+  if (backup) backupMca(file)
   if (!sections.length) return { ok: true, replaced: 0, note: '区块没有 sections' }
 
   let replaced = 0
   let touched = 0
   for (const sec of sections) {
-    const s = sectionIndices(sec, modern, dv)
+    const s = sectionIndices(sec, modern)
     if (!s) continue
     const fromIdx = s.palette.findIndex((p) => paletteName(p) === from)
     if (fromIdx < 0) continue
@@ -295,24 +286,19 @@ export function worldToChunk(X, Z) {
   return { rx, rz, fileName: `r.${rx}.${rz}.mca`, cx, cz, lx: X - cx * 16, lz: Z - cz * 16 }
 }
 
-function findSection(root, modern, sy) {
-  const sections = Array.isArray(root.value.sections) ? root.value.sections : []
-  return sections.find((s) => numOf(s.Y) === sy) || null
-}
-
 // 查询世界坐标处的方块
 export function getBlockAt(worldPath, X, Y, Z) {
   const p = worldToChunk(X, Z)
   const file = resolveRegionFile(worldPath, p.fileName)
   const root = readChunkNbt(file, p.cx, p.cz)
-  const modern = isModern(root)
+  const { sections, modern } = chunkLayout(root)
   const sy = Math.floor(Y / 16)
-  const sec = findSection(root, modern, sy)
+  const sec = sections.find(s => numOf(s.Y) === sy)
   const out = { x: X, y: Y, z: Z, name: AIR, properties: null, region: p.fileName, chunk: [p.cx, p.cz] }
   if (!sec) return out
   const { palette, data } = sectionKey(sec, modern)
   if (!Array.isArray(palette) || !palette.length) return out
-  const indices = decodeIndices(data, palette.length, dataVersionOf(root))
+  const indices = decodeIndices(data, palette.length)
   const entry = palette[indices[(Y - sy * 16) * 256 + p.lz * 16 + p.lx]]
   if (entry) {
     out.name = paletteName(entry)
@@ -328,29 +314,27 @@ export function setBlockAt(worldPath, X, Y, Z, to) {
   const p = worldToChunk(X, Z)
   const file = resolveRegionFile(worldPath, p.fileName)
   const root = readChunkNbt(file, p.cx, p.cz)
-  const modern = isModern(root)
-  const dv = dataVersionOf(root)
+  const { data: chunk, sectionsKey, sections, modern } = chunkLayout(root)
   const sy = Math.floor(Y / 16)
-  let sec = findSection(root, modern, sy)
+  let sec = sections.find(s => numOf(s.Y) === sy)
   const backupPath = backupMca(file)
 
   if (!sec) {
     if (to === AIR) return { ok: true, from: AIR, replaced: 0, backup: backupPath, note: '目标位置所在 section 不存在，本来就是空气' }
     // 创建新 section：调色板 [air, to]，全部索引 0（air），仅目标位指向 to
-    sec = { Y: new NbtNum(TAG.BYTE, sy), block_states: { palette: [{ Name: AIR }, { Name: to }] } }
-    const sections = root.value.sections ||= []
+    sec = { Y: new NbtNum(TAG.BYTE, sy) }
     sections.push(sec)
-    const modern2 = isModern(root)
+    chunk[sectionsKey] = sections
     const indices = new Int32Array(4096)
     indices[(Y - sy * 16) * 256 + p.lz * 16 + p.lx] = 1
-    writeSectionBack(sec, modern2, sec.block_states.palette, indices)
+    writeSectionBack(sec, modern, [{ Name: AIR }, { Name: to }], indices)
     writeChunkBack(file, p.cx, p.cz, root)
     return { ok: true, from: AIR, replaced: 1, backup: backupPath }
   }
 
   const { palette, data } = sectionKey(sec, modern)
   if (!Array.isArray(palette) || !palette.length) return { error: 'section 调色板异常' }
-  const indices = decodeIndices(data, palette.length, dv)
+  const indices = decodeIndices(data, palette.length)
   const pos = (Y - sy * 16) * 256 + p.lz * 16 + p.lx
   const from = paletteName(palette[indices[pos]] || { Name: AIR })
   if (from === to) return { ok: true, from, replaced: 0, note: '目标方块与当前相同', backup: backupPath }
@@ -364,24 +348,29 @@ export function setBlockAt(worldPath, X, Y, Z, to) {
 
 // ---------------- 按坐标范围（长方体）替换 ----------------
 
-// 计划：把世界坐标长方体拆成受影响的区块列表（只含区域文件已存在的）
+// 按已生成区域的区块位置表查找范围内真正存在的区块。
 export function planBox(worldPath, box) {
   const b = normBox(box)
   const items = []
-  const regions = new Set()
   const cx1 = Math.floor(b.minX / 16), cx2 = Math.floor(b.maxX / 16)
   const cz1 = Math.floor(b.minZ / 16), cz2 = Math.floor(b.maxZ / 16)
-  for (let cx = cx1; cx <= cx2; cx++) {
-    for (let cz = cz1; cz <= cz2; cz++) {
-      const rx = Math.floor(cx / 32), rz = Math.floor(cz / 32)
-      const fileName = `r.${rx}.${rz}.mca`
-      const file = path.join(worldPath, 'region', fileName)
-      if (!fs.existsSync(file)) continue // 该区域还没生成地形，跳过
-      regions.add(fileName)
-      items.push({ file: fileName, cx, cz })
+  const dir = path.join(worldPath, 'region')
+  for (const file of listEntries(dir, '.mca')) {
+    const match = /^r\.(-?\d+)\.(-?\d+)\.mca$/.exec(file)
+    if (!match) continue
+    const startX = Number(match[1]) * 32, startZ = Number(match[2]) * 32
+    const minX = Math.max(cx1, startX), maxX = Math.min(cx2, startX + 31)
+    const minZ = Math.max(cz1, startZ), maxZ = Math.min(cz2, startZ + 31)
+    if (minX > maxX || minZ > maxZ) continue
+    const { exists } = readRegionHeader(path.join(dir, file))
+    for (let cx = minX; cx <= maxX; cx++) {
+      for (let cz = minZ; cz <= maxZ; cz++) {
+        if (exists[regionIndex(cx, cz)]) items.push({ file, cx, cz })
+      }
     }
   }
-  return { box: b, items, regions: [...regions], totalChunks: items.length }
+  items.sort((a, b) => a.cx - b.cx || a.cz - b.cz)
+  return { box: b, items, regions: [...new Set(items.map(item => item.file))], totalChunks: items.length }
 }
 
 function normBox(box) {
@@ -395,11 +384,12 @@ function normBox(box) {
   const y2 = i(ranged ? raw.maxY : raw.y2)
   const z1 = i(ranged ? raw.minZ : raw.z1)
   const z2 = i(ranged ? raw.maxZ : raw.z2)
-  if ([x1, x2, y1, y2, z1, z2].some((v) => !Number.isFinite(v))) throw new Error('坐标必须是数字')
-  if (y1 < -2032 || y2 > 2031) throw new Error('Y 超出范围（-2032 ~ 2031）')
+  if (![x1, x2, y1, y2, z1, z2].every(Number.isSafeInteger)) throw new Error('坐标必须是有效整数')
+  const minY = Math.min(y1, y2), maxY = Math.max(y1, y2)
+  if (minY < -2032 || maxY > 2031) throw new Error('Y 超出范围（-2032 ~ 2031）')
   return {
     minX: Math.min(x1, x2), maxX: Math.max(x1, x2),
-    minY: Math.max(-2032, Math.min(y1, y2)), maxY: Math.max(-2032, Math.max(y1, y2)),
+    minY, maxY,
     minZ: Math.min(z1, z2), maxZ: Math.max(z1, z2)
   }
 }
@@ -414,11 +404,9 @@ export function replaceBoxInChunk(worldPath, fileName, cx, cz, box, from, to, { 
   const oz1 = Math.max(b.minZ, bz1), oz2 = Math.min(b.maxZ, bz1 + 15)
   if (ox1 > ox2 || oz1 > oz2) return { ok: true, replaced: 0, note: '范围与该区块不相交' }
 
-  if (backup) backupMca(file)
   const root = readChunkNbt(file, cx, cz)
-  const modern = isModern(root)
-  const dv = dataVersionOf(root)
-  const sections = Array.isArray(root.value.sections) ? root.value.sections : []
+  const { sections, modern } = chunkLayout(root)
+  if (backup) backupMca(file)
   const matchAll = !from || from === '*'
   const fromN = matchAll ? '' : String(from).trim()
   let replaced = 0
@@ -429,9 +417,9 @@ export function replaceBoxInChunk(worldPath, fileName, cx, cz, box, from, to, { 
     if (secY < sy1 || secY > sy2) continue
     const { palette, data } = sectionKey(sec, modern)
     if (!Array.isArray(palette) || !palette.length) continue
-    const indices = decodeIndices(data, palette.length, dv)
+    const indices = decodeIndices(data, palette.length)
     const names = palette.map(paletteName)
-    const toIdx0 = names.indexOf(to)
+    let toIdx = names.indexOf(to)
 
     let changed = false
     const ly1 = Math.max(0, b.minY - secY * 16), ly2 = Math.min(15, b.maxY - secY * 16)
@@ -442,13 +430,12 @@ export function replaceBoxInChunk(worldPath, fileName, cx, cz, box, from, to, { 
           const name = names[indices[pos]] || AIR
           if (!matchAll && name !== fromN) continue
           if (name === to) continue
-          let tIdx = toIdx0
-          if (tIdx < 0) {
-            tIdx = palette.length
+          if (toIdx < 0) {
+            toIdx = palette.length
             palette.push({ Name: to })
             names.push(to)
           }
-          indices[pos] = tIdx
+          indices[pos] = toIdx
           replaced++
           changed = true
         }
@@ -486,25 +473,24 @@ function writeChunkBack(file, cx, cz, root) {
   const needSectors = Math.ceil(body.length / SECTOR)
   const buf = fs.readFileSync(file)
 
-  const { offset, count } = locAt(buf, regionIndex(cx, cz))
+  const slot = regionIndex(cx, cz)
+  const { offset, count } = locAt(buf, slot)
   if (offset === 0 || count === 0) throw new Error('区块不存在，无法写回')
 
+  let target = buf
+  let writeAt = offset
   if (needSectors > count) {
     // 原位置放不下：追加到文件末尾（旧扇区成为空洞，无害）
-    const writeAt = Math.ceil(buf.length / SECTOR)
-    const grown = Buffer.alloc((writeAt + needSectors) * SECTOR)
-    buf.copy(grown, 0)
-    body.copy(grown, writeAt * SECTOR)
-    grown.writeUInt32BE((writeAt << 8) | needSectors, (cz * 32 + cx) * 4)
-    grown.writeUInt32BE(Math.floor(Date.now() / 1000), SECTOR + (cz * 32 + cx) * 4)
-    fs.writeFileSync(file, grown)
-  } else {
-    body.copy(buf, offset * SECTOR)
-    if (needSectors < count) buf.fill(0, offset * SECTOR + body.length, offset * SECTOR + count * SECTOR)
-    buf.writeUInt32BE((offset << 8) | needSectors, (cz * 32 + cx) * 4)
-    buf.writeUInt32BE(Math.floor(Date.now() / 1000), SECTOR + (cz * 32 + cx) * 4)
-    fs.writeFileSync(file, buf)
+    writeAt = Math.ceil(buf.length / SECTOR)
+    if (writeAt > 0xffffff || needSectors > 255) throw new Error('区块数据超出区域文件可存储范围')
+    target = Buffer.alloc((writeAt + needSectors) * SECTOR)
+    buf.copy(target)
   }
+  body.copy(target, writeAt * SECTOR)
+  if (needSectors < count) target.fill(0, writeAt * SECTOR + body.length, writeAt * SECTOR + count * SECTOR)
+  target.writeUInt32BE(writeAt * 256 + needSectors, slot * 4)
+  target.writeUInt32BE(Math.floor(Date.now() / 1000), SECTOR + slot * 4)
+  fs.writeFileSync(file, target)
 }
 
 // 区域文件级备份（批量替换前调用一次即可）

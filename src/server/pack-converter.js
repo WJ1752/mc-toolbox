@@ -12,8 +12,11 @@ import { hydrateCurseForgeFiles } from './curseforge-pack.js'
 import { applyServerCompatibility, serverRemovalReason } from './server-compatibility.js'
 import { resolveDownload, listLoaderVersions } from './servercore.js'
 import * as community from './community.js'
-import { downloadVerified } from './verified-download.js'
-import { runPoolAdaptive } from './launcher/download.js'
+import { downloadFromMirrors, runPoolAdaptive } from './launcher/download.js'
+import { canGrowConcurrency } from './launcher/source-select.js'
+import { availableBytes } from './launcher/install-space.js'
+import { toolboxPackIndex } from './pack-manifest.js'
+import { isMinecraftVersion } from '../../public/js/core/mc-version.js'
 import { detectPackRuntime, mergeRuntime, findPackRoot } from './pack-runtime.js'
 export { detectPackRuntime } from './pack-runtime.js'
 import { promisify } from 'node:util'
@@ -131,21 +134,28 @@ export async function extractZip(filePath, targetDir, onProgress, signal, {
   let unpacked = 0
   try {
     const { index, directoryOffset } = await indexZipFile(fh, filePath)
-    let done = 0
-    const fileCount = index.entries.filter(e => !e.directory).length
+    let plannedBytes = 0
+    let fileCount = 0
     for (const entry of index.entries) {
       signal?.throwIfAborted()
       if (entry.flags & 1) throw new Error('不支持加密 ZIP，请先解压')
       if (entry.compressedSize > maxEntryBytes || entry.size > maxEntryBytes) {
         throw new Error(`ZIP 单文件超过 ${maxEntryBytes / 1024 ** 2} MB：${entry.name}`)
       }
+      if (entry.directory) continue
+      fileCount++
+      plannedBytes += entry.size
+      if (plannedBytes > maxUnpackBytes) {
+        throw new Error(maxUnpackBytes === MAX_UNPACK_BYTES ? '解压后文件超过 8 GB，拒绝处理' : '解压后文件超过可用空间：' + entry.name)
+      }
+    }
+    let done = 0
+    for (const entry of index.entries) {
+      signal?.throwIfAborted()
       const target = path.join(targetDir, ...entry.name.split('/'))
       if (entry.directory) {
         await fsp.mkdir(target, { recursive: true })
         continue
-      }
-      if (entry.size > maxUnpackBytes - unpacked) {
-        throw new Error(maxUnpackBytes === MAX_UNPACK_BYTES ? '解压后文件超过 8 GB，拒绝处理' : '解压后文件超过可用空间：' + entry.name)
       }
       await unpackZipEntry(fh, directoryOffset, entry, target, signal)
       unpacked += entry.size
@@ -158,26 +168,28 @@ export async function extractZip(filePath, targetDir, onProgress, signal, {
   }
 }
 
-async function listFiles(dir, rel = '') {
+async function listFiles(dir, rel = '', signal) {
+  signal?.throwIfAborted()
   const out = []
   for (const ent of await fsp.readdir(dir, { withFileTypes: true })) {
     const full = path.join(dir, ent.name)
     const next = rel ? path.join(rel, ent.name) : ent.name
-    if (ent.isDirectory()) out.push(...await listFiles(full, next))
+    if (ent.isDirectory()) out.push(...await listFiles(full, next, signal))
     else if (ent.isFile()) out.push({ full, rel: next.replace(/\\/g, '/') })
   }
   return out
 }
 
 export async function packDirectory(sourceDir, outputFile, onProgress, signal) {
-  const files = await listFiles(sourceDir)
+  const files = await listFiles(sourceDir, '', signal)
   if (files.length >= 65535) throw new Error('服务端包超过 65534 个文件，暂不支持生成 ZIP64；请清理客户端缓存后重试')
   // 先取一次文件大小：循环里要校验上限，同时把总字节数提供给「打包速度」。
   const sizes = []
   let totalBytes = 0
   for (const file of files) {
+    signal?.throwIfAborted()
     const size = (await fsp.stat(file.full)).size
-    if (size > 512 * 1024 ** 2) throw new Error('单文件超过 512 MB：' + file.rel + '，请检查是否包含客户端缓存或不需要的文件')
+    if (size > MAX_ZIP_ENTRY_BYTES) throw new Error('单文件超过 512 MB：' + file.rel + '，请检查是否包含客户端缓存或不需要的文件')
     sizes.push(size)
     totalBytes += size
   }
@@ -283,55 +295,57 @@ async function normalizePackLayout(root, signal) {
 }
 
 async function hydrateModrinthFiles(root, onProgress, signal) {
-  const indexPath = path.join(root, 'modrinth.index.json')
-  const index = await readJson(indexPath)
-  if (!index || !Array.isArray(index.files) || !index.files.length) return { downloaded: 0, skipped: 0 }
+  let index = await readJson(path.join(root, 'modrinth.index.json'))
+  if (!index) {
+    const manifest = await readJson(path.join(root, 'manifest.json'))
+    if (manifest?.manifestType === 'mc-toolbox') index = toolboxPackIndex(manifest).index
+  }
+  if (index?.files !== undefined && !Array.isArray(index.files)) throw new Error('整合包文件清单格式无效')
+  if (!index?.files?.length) return { downloaded: 0, skipped: 0 }
   // 并行下载：整合包动辄几百个 mod 文件，串行逐个下载在按连接限速的 CDN 上
   // 非常慢；起并发 8，整体慢时自动加到 48 条。
   const files = index.files
   const count = files.length
   const counter = { received: 0 }
+  const urlsByPack = [...new Set(files.flatMap(item => Array.isArray(item?.downloads) ? item.downloads : []))]
   let done = 0
   let skipped = 0
   const reportOne = (received, totalRel, label) => {
     // 进度按「已完成文件数 + 当前文件字节数」折算，避免并行阶段进度条来回跳。
     const itemProgress = Number.isFinite(totalRel) && totalRel > 0 ? Math.min(1, received / totalRel) : 0
-    report(onProgress, 'mods-download', 28 + Math.min(count, done) / count * 15 + itemProgress * (15 / count), label)
+    report(onProgress, 'mods-download', 28 + (done + skipped) / count * 15 + itemProgress * (15 / count), label)
   }
   await runPoolAdaptive(files, async (item, _index, downloadSignal) => {
+    if (!item || typeof item !== 'object') throw new Error('整合包文件清单包含无效条目')
     if (item.env?.server === 'unsupported') { skipped++; return }
     const rel = safeRelativeName(item.path)
     if (!rel) throw new Error(`Modrinth 索引包含非法文件路径：${item.path}`)
     const target = path.join(root, ...rel.split('/'))
     const hashes = item.hashes || {}
-    const algorithm = ['sha512', 'sha1'].find(a => hashes[a])
-    if (!algorithm) throw new Error(`Modrinth 索引缺少文件校验值：${rel}`)
-    if (fs.existsSync(target)) {
-      const digest = crypto.createHash(algorithm)
-      for await (const chunk of fs.createReadStream(target, { signal: downloadSignal })) digest.update(chunk)
-      if (digest.digest('hex').toLowerCase() === String(hashes[algorithm]).toLowerCase()) { skipped++; return }
-    }
+    if (!hashes.sha512 && !hashes.sha1) throw new Error(`Modrinth 索引缺少文件校验值：${rel}`)
     const urls = Array.isArray(item.downloads) ? item.downloads : []
     if (!urls.length) throw new Error(`Modrinth 索引缺少下载地址：${rel}`)
-    let complete = false
-    let lastError = null
-    for (const url of urls) {
-      try {
-        let lastReceived = 0
-        await downloadVerified(url, target, { signal: downloadSignal, size: item.fileSize, hash: hashes[algorithm], algorithm, maxBytes: 512 * 1024 ** 2,
-          onProgress: ({ received, total }) => {
-            counter.received += received - lastReceived
-            lastReceived = received
-            reportOne(received, total || item.fileSize || 0,
-              `Modrinth ${Math.min(count, done + 1)}/${count}：${path.basename(rel)} · 已下载 ${Math.round(received / 1024)} KB${total ? ` / ${Math.round(total / 1024)} KB` : ''}`)
-          } })
-        complete = true; break
-      } catch (e) { downloadSignal.throwIfAborted(); lastError = e }
+    let lastReceived = 0
+    try {
+      const result = await downloadFromMirrors(urls, target, {
+        signal: downloadSignal, expectedSize: item.fileSize, hashes, maxBytes: MAX_ZIP_ENTRY_BYTES,
+        onProgress: ({ received, total, cached, restored = 0 }) => {
+          if (cached) return
+          const network = received - restored
+          counter.received += Math.max(0, network - lastReceived)
+          lastReceived = Math.max(lastReceived, network)
+          reportOne(received, total || item.fileSize || 0,
+            `Modrinth ${Math.min(count, done + skipped + 1)}/${count}：${path.basename(rel)} · 已下载 ${Math.round(received / 1024)} KB${total ? ` / ${Math.round(total / 1024)} KB` : ''}`)
+        }
+      })
+      if (result.cached) skipped++
+      else done++
+    } catch (e) {
+      downloadSignal.throwIfAborted()
+      throw new Error(`下载 Modrinth 文件失败：${rel}（${e.message}）`, { cause: e })
     }
-    if (!complete) throw new Error(`下载 Modrinth 文件失败：${rel}${lastError ? `（${lastError.message}）` : ''}`)
-    done++
-    report(onProgress, 'mods-download', 28 + Math.min(count, done) / count * 15, `正在下载 mod ${Math.min(count, done + 1)}/${count}：${path.basename(rel)}`)
-  }, { start: 8, max: 48, counter, signal })
+    report(onProgress, 'mods-download', 28 + (done + skipped) / count * 15, `正在补齐文件 ${done + skipped}/${count}：${path.basename(rel)}`)
+  }, { start: 8, max: 48, counter, signal, canGrow: () => canGrowConcurrency(urlsByPack) })
   return { downloaded: done, skipped }
 }
 
@@ -447,16 +461,26 @@ async function installCoreForPack(root, runtime, onProgress, options, signal) {
     return { ...launch, bundledJava }
   } finally {
     if (signal?.aborted) await community.cancelJobAndWait(job.id)
+    community.forgetInternalJob(job.id)
   }
 }
 
-async function uniqueOutput(dir, name) {
+const publishingPaths = new Set()
+
+function outputKey(file) {
+  return process.platform === 'win32' ? file.toLowerCase() : file
+}
+
+function reserveOutput(dir, name) {
   const safe = String(name || 'server-pack.zip').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
   const ext = path.extname(safe) || '.zip'
   const stem = path.basename(safe, ext)
   let candidate = path.join(dir, safe)
   let i = 1
-  while (fs.existsSync(candidate)) candidate = path.join(dir, `${stem} (${i++})${ext}`)
+  while (fs.existsSync(candidate) || publishingPaths.has(outputKey(candidate))) {
+    candidate = path.join(dir, `${stem} (${i++})${ext}`)
+  }
+  publishingPaths.add(outputKey(candidate))
   return candidate
 }
 
@@ -560,7 +584,34 @@ export function planModRemoval(modsDirs, clientModIds, autoDetectEnv, runtime = 
     }
   }
 
+  const { protectedBy, missing, versionWarnings } = protectModDependencies(all, remove, runtime)
+  for (const record of matched) {
+    const dependents = protectedBy.get(record.path)
+    if (dependents) record.protectedBy = [...dependents].join('、')
+  }
+  const dedupedMissing = []
+  const seenMissing = new Set()
+  for (const item of missing) {
+    const key = `${item.mod.path}|${item.dep.id}|${item.dep.range}|${item.reason}`
+    if (!seenMissing.has(key)) { seenMissing.add(key); dedupedMissing.push(item) }
+  }
+  if (dedupedMissing.length) {
+    const lines = dedupedMissing.slice(0, 30).map(({ mod, dep, provider, reason }) => {
+      const source = mod.modid || mod.name || path.basename(mod.path)
+      const requirement = dep.range || '任意版本'
+      if (reason === 'version') return `- ${source} 需要 ${dep.id} ${requirement}，当前为 ${provider?.version || '未知版本'}`
+      return `- ${source} 需要 ${dep.id} ${requirement}`
+    })
+    if (dedupedMissing.length > lines.length) lines.push(`- 还有 ${dedupedMissing.length - lines.length} 项依赖未列出`)
+    throw new Error(`无法生成可启动服务端：检测到 ${dedupedMissing.length} 项必需模组依赖缺失或版本不符合。\n${lines.join('\n')}\n\n可能是客户端模组被误删、整合包本身缺文件，或该整合包需要官方服务端专用文件。请补齐依赖后重试。`)
+  }
+  return { remove, matched, total: all.length, versionWarnings }
+}
+
+// Keep required providers of the active mods that will remain after the operation.
+export function protectModDependencies(all, remove, runtime = {}) {
   const providers = new Map()
+  const protectedBy = new Map()
   for (const mod of all) {
     const modids = Array.isArray(mod.modids) && mod.modids.length ? mod.modids : (mod.modid ? [mod.modid] : [])
     for (const modid of modids) {
@@ -596,29 +647,13 @@ export function planModRemoval(modsDirs, clientModIds, autoDetectEnv, runtime = 
       }
       if (remove.has(provider.path)) {
         remove.delete(provider.path)
-        const record = matched.find((item) => item.path === provider.path)
-        if (record) record.protectedBy = mod.modid || mod.name
+        protectedBy.set(provider.path, new Set())
         queued.push(provider)
       }
+      protectedBy.get(provider.path)?.add(mod.modid || mod.name || mod.file)
     }
   }
-  const dedupedMissing = []
-  const seenMissing = new Set()
-  for (const item of missing) {
-    const key = `${item.mod.path}|${item.dep.id}|${item.dep.range}|${item.reason}`
-    if (!seenMissing.has(key)) { seenMissing.add(key); dedupedMissing.push(item) }
-  }
-  if (dedupedMissing.length) {
-    const lines = dedupedMissing.slice(0, 30).map(({ mod, dep, provider, reason }) => {
-      const source = mod.modid || mod.name || path.basename(mod.path)
-      const requirement = dep.range || '任意版本'
-      if (reason === 'version') return `- ${source} 需要 ${dep.id} ${requirement}，当前为 ${provider?.version || '未知版本'}`
-      return `- ${source} 需要 ${dep.id} ${requirement}`
-    })
-    if (dedupedMissing.length > lines.length) lines.push(`- 还有 ${dedupedMissing.length - lines.length} 项依赖未列出`)
-    throw new Error(`无法生成可启动服务端：检测到 ${dedupedMissing.length} 项必需模组依赖缺失或版本不符合。\n${lines.join('\n')}\n\n可能是客户端模组被误删、整合包本身缺文件，或该整合包需要官方服务端专用文件。请补齐依赖后重试。`)
-  }
-  return { remove, matched, total: all.length, versionWarnings }
+  return { protectedBy, missing, versionWarnings }
 }
 
 export async function convertPack({ source, outputDir = '', outputName = '', clientModIds = [], autoDetectEnv = true, uploaded = false, installServerCore = false, runtime = null, memory = '4G', minMemory = '1G', javaPath = '', bundleJava = false, curseForgeApiKey = '', worldPreset = '', onProgress, signal }) {
@@ -634,11 +669,20 @@ export async function convertPack({ source, outputDir = '', outputName = '', cli
 
   const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'mc-toolbox-convert-'))
   let staging = path.join(tempRoot, 'pack')
-  await fsp.mkdir(staging)
   let sourceInfo = { unpacked: false, entries: 0 }
   try {
+    await fsp.mkdir(staging)
     report(onProgress, 'extract', isDir ? null : 2, isDir ? '正在复制整合包目录' : '正在解压整合包')
+    const free = await availableBytes(tempRoot)
     if (isDir) {
+      if (free !== null) {
+        let needed = 0
+        for (const { full } of await listFiles(input, '', signal)) {
+          signal?.throwIfAborted()
+          needed += (await fsp.stat(full)).size
+          if (needed > free) throw new Error('临时目录空间不足，无法复制整合包')
+        }
+      }
       let copied = 0, last = 0
       await fsp.cp(input, staging, { recursive: true, force: true, filter: file => {
         signal?.throwIfAborted(); copied++
@@ -647,13 +691,16 @@ export async function convertPack({ source, outputDir = '', outputName = '', cli
       } })
     }
     else {
-      const result = await extractZip(input, staging, (p, name) => report(onProgress, 'extract', 2 + p * 23, name), signal)
+      const result = await extractZip(input, staging, (p, name) => report(onProgress, 'extract', 2 + p * 23, name), signal, {
+        maxUnpackBytes: Math.min(free ?? MAX_UNPACK_BYTES, MAX_UNPACK_BYTES)
+      })
       sourceInfo = { unpacked: true, entries: result.index.entries.length, bytes: result.unpacked }
     }
     report(onProgress, 'scan', 28, '正在识别整合包版本和加载器')
     const completeManual = runtime?.mc && runtime?.loader && (runtime.loader === 'vanilla' || runtime.loaderVersion)
     const detectedRuntime = await detectPackRuntime(staging, { signal }).catch(e => { if (completeManual && !signal?.aborted) return null; throw e })
     const selectedRuntime = mergeRuntime(detectedRuntime, runtime || {})
+    if (selectedRuntime.mc && !isMinecraftVersion(selectedRuntime.mc)) throw new Error('请填写有效的 Minecraft 版本')
     if (selectedRuntime.loader === 'cleanroom' && !selectedRuntime.loaderVersion) selectedRuntime.loaderVersion = (await listLoaderVersions('cleanroom', '1.12.2'))[0]?.version || ''
     staging = await findPackRoot(staging, detectedRuntime, signal)
     if (installServerCore && (!selectedRuntime?.mc || !selectedRuntime?.loader || (selectedRuntime.loader !== 'vanilla' && !selectedRuntime.loaderVersion))) {
@@ -698,17 +745,17 @@ export async function convertPack({ source, outputDir = '', outputName = '', cli
       : (isDir ? path.dirname(input) : (uploaded ? defaultDownloadsDir() : path.dirname(input)))
     await fsp.mkdir(dir, { recursive: true })
     const base = outputName || `${path.basename(input, path.extname(input))}-server.zip`
-    const output = await uniqueOutput(dir, base.toLowerCase().endsWith('.zip') ? base : base + '.zip')
     report(onProgress, 'pack', 90, '正在生成服务端压缩包')
-    const partial = path.join(tempRoot, 'output.zip')
-    const packed = await packDirectory(staging, partial, (p, name) => report(onProgress, 'pack', 90 + p * 9, name), signal)
-    signal?.throwIfAborted()
-    const pendingOutput = output + '.part-' + crypto.randomUUID()
+    const pendingOutput = path.join(dir, '.mtb-convert-' + crypto.randomUUID() + '.part')
+    let output, packed
     try {
-      await fsp.copyFile(partial, pendingOutput)
+      packed = await packDirectory(staging, pendingOutput, (p, name) => report(onProgress, 'pack', 90 + p * 9, name), signal)
+      const realDir = await fsp.realpath(dir)
       signal?.throwIfAborted()
       report(onProgress, 'publishing', 99, '正在保存最终压缩包…')
-      await fsp.rename(pendingOutput, output)
+      signal?.throwIfAborted()
+      output = reserveOutput(realDir, base.toLowerCase().endsWith('.zip') ? base : base + '.zip')
+      try { await fsp.rename(pendingOutput, output) } finally { publishingPaths.delete(outputKey(output)) }
     } finally { await fsp.rm(pendingOutput, { force: true }) }
     const warnings = [...versionWarnings]
     if (!outputDir) warnings.push(uploaded ? '未选择输出目录，拖入的文件已输出到系统下载目录。' : '未选择输出目录，已输出到客户端原文件所在目录。')

@@ -45,7 +45,7 @@ from .engines import BaseEngine, EngineError, create_engine
 from .glossary import Glossary
 from .placeholders import PlaceholderGuard, PlaceholderOrderError
 from .parsers import get_parser
-from .scanner import ScanOptions, scan
+from .scanner import ScanCancelled, ScanOptions, scan
 from . import snapshot
 
 logger = logging.getLogger("mc_i18n.pipeline")
@@ -343,19 +343,31 @@ class TranslationPipeline:
                              else list(self.app.engine.fallback)),
             dry_run=options.dry_run,
         )
+        if result.engine_primary != "demo":
+            result.engine_fallback = [name for name in result.engine_fallback if name not in ("demo", result.engine_primary)]
         policy = resolve_existing_policy(options)
         result.existing_policy = policy.value
+
+        def cancel_preparation() -> PipelineResult:
+            result.cancelled = True
+            result.duration_sec = round(time.perf_counter() - started, 3)
+            return result
 
         # ---- 1) 扫描 ----
         logger.info("开始扫描整合包：%s", pack_root)
         _report("scan", 0, 0)
-        report = scan(pack_root, ScanOptions(
-            source_lang=options.source_lang,
-            target_lang=options.target_lang,
-            include_jars=options.include_jars,
-            # 扫描器内部逐文件进度 → 统一经 _report 转发（stage="scan"）
-            progress_cb=lambda done, total: _report("scan", done, total),
-        ))
+        try:
+            report = scan(pack_root, ScanOptions(
+                source_lang=options.source_lang,
+                target_lang=options.target_lang,
+                include_jars=options.include_jars,
+                progress_cb=lambda done, total: _report("scan", done, total),
+                cancel_check=options.cancel_check,
+            ))
+        except ScanCancelled:
+            return cancel_preparation()
+        if options.cancel_check and options.cancel_check():
+            return cancel_preparation()
         refs = [r for r in report.files if r.is_source_candidate and r.parse_status == "ok"]
         result.files_total = len(refs)
         # ---- 1.5) 处理"整合包已自带目标语言翻译"的文件 ----
@@ -368,6 +380,8 @@ class TranslationPipeline:
         if policy is ExistingTargetPolicy.SKIP:
             kept: list = []
             for sk_idx, ref in enumerate(refs):
+                if options.cancel_check and options.cancel_check():
+                    return cancel_preparation()
                 # 跳过检查需要逐个解包 jar 比对目标语言文件，大包下耗时可观，
                 # 纳入 scan 阶段进度（调用方据此显示"检查已有翻译 x/n"）
                 _report("scan", sk_idx + 1, len(refs))
@@ -425,7 +439,6 @@ class TranslationPipeline:
 
         out_dir = Path(options.out_dir) if options.out_dir else \
             pack_root / ".mc-i18n" / "translated"
-        cache = self._make_cache(pack_root, options, result)
 
         # ---- 3) 收集与去重 + 占位符保护 ----
         guard = PlaceholderGuard(self.app.protect)
@@ -438,6 +451,8 @@ class TranslationPipeline:
         # 的计时器钉在阶段真正开始处（否则第一条完成时 elapsed≈0，ETA 会失真）
         _report("collect", 0, len(refs))
         for col_idx, ref in enumerate(refs):
+            if options.cancel_check and options.cancel_check():
+                return cancel_preparation()
             _report("collect", col_idx + 1, len(refs))
             try:
                 text, _meta = decode_bytes(exporters.read_ref_bytes(pack_root, ref))
@@ -462,6 +477,8 @@ class TranslationPipeline:
                     logger.info("增量合并 %s：沿用既有译文 %d 条，其余补翻",
                                 ref.path_in_pkg, len(kept))
             for entry in parsed.entries.values():
+                if options.cancel_check and options.cancel_check():
+                    return cancel_preparation()
                 source = entry.value
                 if not source.strip():
                     continue          # 空值不翻译
@@ -487,6 +504,10 @@ class TranslationPipeline:
                         result.entries_passthrough)
         result.unique_sources = len(tasks_by_source)
         logger.info("原文去重后 %d 条待处理", len(tasks_by_source))
+
+        if options.cancel_check and options.cancel_check():
+            return cancel_preparation()
+        cache = self._make_cache(pack_root, options, result)
 
         # ---- 增量统计：与上次快照对比，得到"本次新增"条目数 ----
         current_fp = {snapshot.fingerprint(s) for s in tasks_by_source}
@@ -601,19 +622,27 @@ class TranslationPipeline:
         # v0.3.8：阶段起点上报（ETA 计时基准，见 _report 的 eta_sec 说明）
         if report_progress is not None:
             report_progress("translate", 0, total_tasks)
+        if options.cancel_check and options.cancel_check():
+            result.cancelled = True
+            return
         # 术语回填回调：restore 返回术语"原文"，统一替换为译法（None = 未启用）
         def _post_restore(text: str) -> str:
             return options.glossary.apply_after_restore(text) if options.glossary else text
 
+        def _run_batch(batch_tasks):
+            if options.cancel_check and options.cancel_check():
+                raise concurrent.futures.CancelledError()
+            return self._translate_batch(batch_tasks, primary, fallbacks, guard, cache,
+                                         options.target_lang, _post_restore)
+
         with ThreadPoolExecutor(max_workers=max(1, workers),
                                 thread_name_prefix="mc-i18n") as pool:
             # future → 该批任务数（完成后用于累计进度；v0.3.3 真实进度条）
-            futures = {
-                pool.submit(self._translate_batch, batch_tasks, primary,
-                            fallbacks, guard, cache, options.target_lang,
-                            _post_restore): len(batch_tasks)
-                for batch_tasks in self._group_batches(batches, pending)
-            }
+            futures = {}
+            for batch_tasks in self._group_batches(batches, pending):
+                if options.cancel_check and options.cancel_check():
+                    break
+                futures[pool.submit(_run_batch, batch_tasks)] = len(batch_tasks)
             done_tasks = 0
             cancelled = False
             # v0.3.8 ETA 基准：从“第一批发出去”开始计时，而不是从进入函数起算
@@ -649,7 +678,7 @@ class TranslationPipeline:
                                 sum(1 for f in futures if not f.done()))
                     for f in futures:
                         f.cancel()
-            if cancelled:
+            if cancelled or (options.cancel_check and options.cancel_check()):
                 result.cancelled = True
                 logger.info("已停止翻译：已完成的 %d 条照常导出，"
                             "未翻译的保留原文（重新运行可自动续翻，缓存生效）",

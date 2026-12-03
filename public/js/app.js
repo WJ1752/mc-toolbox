@@ -2,7 +2,7 @@ import { api } from './core/api.js'
 import { h, clear, $, debounce, escapeHtml } from './core/dom.js'
 import { toast } from './core/toast.js'
 import { TileGrid, resolveTileColumn } from './core/grid.js'
-import { isActiveJob, jobMetaText, jobProgress, jobStatusLabel } from './core/jobs.js'
+import { cancelJobMessage, isActiveJob, jobMetaText, jobProgress, jobStatusLabel, readJobSnapshot } from './core/jobs.js'
 import { setChartTimeFormat } from './core/chart.js'
 import { initSettings } from './core/settings.js'
 import { openModal, confirmDialog, isModalOpen, setDangerConfirmEnabled } from './core/modal.js'
@@ -47,9 +47,12 @@ let grid
 let settingsUI
 let commandUI
 let jobsTimer = null
+let jobsRequest = 0
 let engineTimer = null
 let railActive = ''
 let lastColumns = 0
+let tileSync = null
+let workbenchReady = false
 
 /* ------------------------------------------------------------------ */
 /* settings application                                                */
@@ -133,6 +136,7 @@ function syncColumnControl(cols, effective) {
 
 const persistLayout = debounce(async () => {
   if (!state.settings) return
+  try { await ensureWorkbenchReady() } catch { return }
   const layout = grid.order().map((id) => {
     const t = state.tiles.get(id)
     // 保存用户列位，而不是窗口变窄时 clamp 后的显示列。
@@ -247,7 +251,8 @@ function updateWorkspaceMeta() {
   updateCollapseBtn()
 }
 
-function setAllCollapsed(v) {
+async function setAllCollapsed(v) {
+  await ensureWorkbenchReady()
   for (const tile of state.tiles.values()) {
     const wasCollapsed = tile.collapsed
     tile.collapsed = v
@@ -562,10 +567,12 @@ function markRail(id) {
   }
 }
 
-function navigateFeature(id) {
+async function navigateFeature(id) {
   const feature = state.features.find((f) => f.id === id)
   if (!feature) return
   setPage('workbench')
+  await ensureWorkbenchReady()
+  if (state.page !== 'workbench') return
   let tile = state.tiles.get(id)
   if (!tile) {
     if (!feature.enabled) {
@@ -614,7 +621,7 @@ async function addFeature(feature, { silent = false } = {}) {
 }
 
 function openAddTile() {
-  const available = state.features.filter((f) => f.enabled && !state.tiles.has(f.id))
+  const available = state.features.filter((f) => f.enabled && !f.visible && !state.tiles.has(f.id))
   const box = h('div', { class: 'col', style: { gap: '6px' } })
   if (!available.length) {
     box.appendChild(h('div', { class: 'empty-state' },
@@ -640,7 +647,22 @@ function openAddTile() {
   const modal = openModal({ title: '添加磁贴', size: 'md', body: box, buttons: [{ label: '关闭', class: 'btn-ghost' }] })
 }
 
-async function syncTiles() {
+function syncTiles() {
+  const previous = tileSync || Promise.resolve()
+  const next = previous.catch(() => {}).then(syncTilesNow).then(() => { workbenchReady = true })
+  tileSync = next
+  return next.finally(() => { if (tileSync === next) tileSync = null })
+}
+
+function ensureWorkbenchReady() {
+  return tileSync || (workbenchReady ? Promise.resolve() : syncTiles())
+}
+
+function loadWorkbench() {
+  ensureWorkbenchReady().catch(error => toast('加载工作台失败：' + error.message, 'err'))
+}
+
+async function syncTilesNow() {
   const wanted = state.features.filter((f) => f.enabled && f.visible)
   const wantedIds = new Set(wanted.map((f) => f.id))
   for (const id of Array.from(state.tiles.keys())) {
@@ -773,6 +795,7 @@ function setPage(page, { silent = false } = {}) {
     try { state.launcher?.activate?.() } catch (e) { console.warn('[launcher] activate', e) }
   } else {
     try { state.launcher?.deactivate?.() } catch {}
+    loadWorkbench()
     requestAnimationFrame(() => grid?.relayout?.())
   }
   if (changed && !silent) bus.emit('page:changed', page)
@@ -897,13 +920,15 @@ function activeJobCount() {
   return state.jobs.filter(isActiveJob).length + state.launcherJobs.filter(isActiveJob).length
 }
 
-async function refreshJobs() {
+async function refreshJobs(force = false) {
   // 状态栏同时统计社区下载与启动器安装任务；单个来源失败时只降级该来源，
   // 不影响另一个来源的计数。
+  const request = ++jobsRequest
   const [community, launcher] = await Promise.allSettled([
-    api.get('/api/community/jobs'),
-    api.get('/api/launcher/jobs')
+    readJobSnapshot('community', force),
+    readJobSnapshot('launcher', force)
   ])
+  if (request !== jobsRequest) return
   if (community.status !== 'fulfilled' && launcher.status !== 'fulfilled') return
   if (community.status === 'fulfilled') state.jobs = community.value?.items || []
   if (launcher.status === 'fulfilled') state.launcherJobs = launcher.value?.items || []
@@ -915,40 +940,31 @@ async function refreshJobs() {
 
 async function cancelJob(id) {
   try {
-    await api.post('/api/community/jobs/cancel', { id })
+    const result = await api.post('/api/community/jobs/cancel', { id })
+    if (!result.ok) { toast('任务已结束或正在保存文件', 'warn'); return }
     toast('已请求取消任务', 'ok')
-    await refreshJobs()
+    await refreshJobs(true)
   } catch (e) {
     toast('取消失败：' + e.message, 'err')
   }
 }
 
 async function retryJob(job) {
-  if (!job?.url) {
-    toast('该任务缺少下载地址，无法重试', 'err')
-    return
-  }
   try {
-    await api.post('/api/community/download', {
-      url: job.url,
-      filename: job.filename,
-      dir: job.dir,
-      title: job.meta?.project || job.filename,
-      meta: job.meta || {}
-    })
+    await api.post('/api/community/jobs/retry', { id: job.id })
     toast('已重新加入下载队列', 'ok')
-    await refreshJobs()
+    await refreshJobs(true)
   } catch (e) {
     toast('重试失败：' + e.message, 'err')
   }
 }
 
 async function clearAllJobs() {
-  if (!(await confirmDialog('确定取消所有下载任务并清空记录？已下载的文件不会被删除。', { danger: true }))) return
+  if (!(await confirmDialog('确定清空已结束的下载记录？'))) return
   try {
-    await api.del('/api/community/jobs')
+    await api.post('/api/community/jobs/clear-finished', {})
     toast('已清空下载记录', 'ok')
-    await refreshJobs()
+    await refreshJobs(true)
   } catch (e) {
     toast('清空失败：' + e.message, 'err')
   }
@@ -962,9 +978,11 @@ function jobRow(job) {
   const fill = h('i', { style: (barPct == null ? {} : { width: barPct + '%' }) })
   const bar = h('div', { class: 'bar' + (indeterminate ? ' indeterminate' : '') + ' j-bar' }, fill)
   const actions = h('div', { class: 'j-actions' })
-  if (['queued', 'running'].includes(job.status)) {
-    actions.appendChild(btn('取消', { size: 'xs', variant: 'danger', onClick: () => cancelJob(job.id) }))
-  } else if (job.status === 'failed' && job.url) {
+  if (['queued', 'running', 'installing'].includes(job.status)) {
+    actions.appendChild(btn('取消', { size: 'xs', variant: 'danger', onClick: async () => {
+      if (job.status !== 'installing' || await confirmDialog(cancelJobMessage(job))) await cancelJob(job.id)
+    } }))
+  } else if (job.canRetry) {
     actions.appendChild(btn('重试', { size: 'xs', onClick: () => retryJob(job) }))
   }
   if (job.dir) {
@@ -1031,7 +1049,7 @@ function openTaskDrawer() {
     width: 430,
     render: (body) => renderTaskDrawer(body),
     footer: h('div', { class: 'row', style: { width: '100%', justifyContent: 'space-between' } },
-      btn('刷新', { size: 'sm', iconName: 'refresh', onClick: refreshJobs }),
+      btn('刷新', { size: 'sm', iconName: 'refresh', onClick: () => refreshJobs(true) }),
       btn('清空记录', { size: 'sm', variant: 'danger', onClick: clearAllJobs })
     )
   })
@@ -1067,7 +1085,7 @@ function commandItems() {
     items.push({
       group: '功能',
       label: f.name,
-      hint: state.tiles.has(f.id) ? '定位' : '添加',
+      hint: f.visible ? '定位' : '添加',
       iconName: FEATURE_ICONS[f.id] || 'puzzle',
       keywords: f.desc + ' ' + f.id,
       run: () => navigateFeature(f.id)
@@ -1082,6 +1100,7 @@ function commandItems() {
     { group: '动作', label: '打开任务抽屉', hint: '', iconName: 'download', run: openTaskDrawer },
     { group: '动作', label: '清空任务记录', hint: '', iconName: 'trash', run: clearAllJobs },
     { group: '动作', label: '隐藏所有折叠磁贴', hint: '', iconName: 'eye-off', run: async () => {
+      await ensureWorkbenchReady()
       const collapsed = Array.from(state.tiles.values()).filter((t) => t.collapsed)
       for (const t of collapsed) await hideTile(t.el.dataset.id)
     } }
@@ -1330,12 +1349,13 @@ async function boot() {
   bus.on('launcher:status', handleLauncherStatus)
   bus.on('settings:changed', () => refreshEngineStatus())
 
-  await syncTiles()
+  bindPageSwitch()
 
   try {
     state.launcher = await initLauncherPage({ switchPage: setPage, openSettings: openSettingsPage })
-    bindPageSwitch()
-    setPage('launcher', { silent: true })
+    setPage(state.page, { silent: true })
+    if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(loadWorkbench, { timeout: 1500 })
+    else setTimeout(loadWorkbench, 0)
   } catch (e) {
     console.error('[launcher] 初始化失败', e)
     state.launcher = null

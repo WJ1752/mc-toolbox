@@ -4,11 +4,7 @@ import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { startInstall } from './install.js'
 import { launcherRoot } from './state.js'
-import { isMinecraftVersion } from './version-detect.js'
-
-const COMPONENTS = new Set(['net.minecraft', 'net.fabricmc.fabric-loader', 'net.fabricmc.intermediary', 'org.lwjgl', 'org.lwjgl3'])
-const CONTENT = new Set(['mods', 'config', 'defaultconfigs', 'saves', 'resourcepacks', 'shaderpacks',
-  'screenshots', 'datapacks', 'kubejs', 'scripts', 'options.txt', 'servers.dat'])
+import { multiMcRuntime, multiMcInstanceName, MULTIMC_GAME_DIRS, MULTIMC_CONTENT } from '../pack-manifest.js'
 
 async function entry(file) {
   try { return await fsp.lstat(file) } catch (e) { if (e.code !== 'ENOENT') throw e; return null }
@@ -24,41 +20,27 @@ async function readMetadata(file) {
 async function readInstance(dir) {
   const raw = await readMetadata(path.join(dir, 'mmc-pack.json'))
   if (!raw) throw new Error('缺少 mmc-pack.json')
-  const pack = JSON.parse(raw)
-  if (pack?.formatVersion !== 1 || !Array.isArray(pack.components)) throw new Error('不支持的 mmc-pack.json 格式')
-  const versions = new Map()
-  for (const component of pack.components) {
-    const uid = component?.uid
-    if (!COMPONENTS.has(uid) || component.disabled || versions.has(uid)) throw new Error('不支持的组件组合：' + (uid || '未知组件'))
-    versions.set(uid, String(component.version || component.cachedVersion || ''))
-  }
-  const mc = versions.get('net.minecraft')
-  if (!isMinecraftVersion(mc)) throw new Error('未能识别 Minecraft 版本')
-  const fabric = versions.has('net.fabricmc.fabric-loader')
-  const loaderVersion = versions.get('net.fabricmc.fabric-loader') || ''
-  if (fabric && !/^\d[\w.+-]{0,63}$/.test(loaderVersion)) throw new Error('无效的 Fabric Loader 版本')
-  const intermediary = versions.get('net.fabricmc.intermediary')
-  if (versions.has('net.fabricmc.intermediary') && (!fabric || (intermediary && intermediary !== mc))) throw new Error('Fabric 映射与游戏版本不匹配')
+  const runtime = multiMcRuntime(JSON.parse(raw), ['fabric'])
   for (const sub of ['patches', 'jarmods']) {
     const file = path.join(dir, sub)
     const stat = await entry(file)
     if (stat && (!stat.isDirectory() || (await fsp.readdir(file)).length)) throw new Error('含有自定义 ' + sub + '，无法用标准安装器重建')
   }
   const cfg = await readMetadata(path.join(dir, 'instance.cfg'))
-  const name = /^name=([^\r\n]+)/m.exec(cfg)?.[1].trim() || path.basename(dir)
+  const name = multiMcInstanceName(cfg) || path.basename(dir)
   // Prism 优先使用 minecraft，旧实例可能只含 .minecraft；首次启动前两者都可以为空。
   let gameDir = ''
   let content = []
-  for (const folder of ['minecraft', '.minecraft']) {
+  for (const folder of MULTIMC_GAME_DIRS) {
     const candidate = path.join(dir, folder)
     const stat = await entry(candidate)
     if (!stat) continue
     if (!stat.isDirectory()) throw new Error('游戏目录不是普通目录：' + folder)
     gameDir = candidate
-    content = (await fsp.readdir(candidate)).filter((item) => CONTENT.has(item)).sort()
+    content = (await fsp.readdir(candidate)).filter((item) => MULTIMC_CONTENT.has(item)).sort()
     break
   }
-  return { dir, name, mc, loader: fabric ? 'fabric' : 'vanilla', loaderVersion, gameDir, content }
+  return { dir, name, ...runtime, gameDir, content }
 }
 
 async function selectedDirectory(value) {

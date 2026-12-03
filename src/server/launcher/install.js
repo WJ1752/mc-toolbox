@@ -14,6 +14,8 @@ import { store } from '../store.js'
 import {
   getSettings,
   launcherRoot,
+  PACK_MISSING_FILES,
+  isPackIncomplete,
   createInstance,
   findInstance,
   listInstances,
@@ -40,7 +42,7 @@ import {
   BMCL_MAVEN
 } from './meta.js'
 import { collectLibraries, normalizeOs, requiredJavaMajor } from './launch-plan.js'
-import { downloadFromMirrors, fetchToFile, mirrorFallback, pickFastestSource, runPool, runPoolAdaptive, sha1File } from './download.js'
+import { downloadFromMirrors, runPool, runPoolAdaptive, sha1File } from './download.js'
 import { canGrowConcurrency, cooldownUntil, hostOf } from './source-select.js'
 import { nextSpeed } from './speed-meter.js'
 import { estimateInstallSpace, availableBytes } from './install-space.js'
@@ -51,6 +53,7 @@ import {
 } from './jar-patch.js'
 import { extractZip } from '../pack-converter.js'
 import { hydrateCurseForgeFiles } from '../curseforge-pack.js'
+import { loaderFromCurseForge, toolboxPackIndex, multiMcRuntime, multiMcInstanceName, MULTIMC_GAME_DIRS, MULTIMC_CONTENT } from '../pack-manifest.js'
 import { resolveOnlinePack } from './pack-online.js'
 import { packIdentity, packOverrides, manifestMods, localPackFiles, writePackMarker } from './pack-baseline.js'
 import { cleanDeadPackDownloads } from './pack-resume.js'
@@ -78,15 +81,6 @@ function formatBytes(bytes) {
   if (n >= 1024 ** 2) return `${Math.round((n / 1024 ** 2) * 10) / 10} MB`
   if (n >= 1024) return `${Math.round(n / 1024)} KB`
   return `${n} B`
-}
-
-async function sha512File(file, signal) {
-  const hash = crypto.createHash('sha512')
-  for await (const chunk of fs.createReadStream(file)) {
-    signal?.throwIfAborted()
-    hash.update(chunk)
-  }
-  return hash.digest('hex')
 }
 
 /** 在线整合包文件名只取 basename，避免接口返回的路径逃出缓存目录。 */
@@ -340,7 +334,7 @@ function runJob(job, task) {
       job.log(job.detail, 'ok')
       finishJob(job, 'done')
       // 整个任务成功后才让实例进列表：整合包装加载器只算完成一半。
-      if (job.instanceId) {
+      if (job.instanceId && (job.type === 'install' || job.type === 'repair')) {
         try { updateInstance(job.instanceId, { installing: false, installedAt: Date.now() }) } catch {}
       }
     } catch (e) {
@@ -925,26 +919,36 @@ function netOptions(job, source) {
   }
 }
 
-async function downloadOne(job, artifact, dest, { source, from, to, baseDone, baseTotal, label }) {
+function trackFileProgress(counter) {
+  let last = 0
+  let lastReused = 0
+  return ({ received = 0, restored = 0, cached = false }) => {
+    const reused = cached ? received : restored
+    counter.received += received - last
+    counter.restored = (counter.restored || 0) + reused - lastReused
+    counter.network = counter.received - counter.restored
+    last = received
+    lastReused = reused
+  }
+}
+
+async function downloadOne(job, artifact, dest, { source, from, to, baseDone, baseTotal, label, signal }) {
   const urls = artifactUrls(artifact, source)
   if (!urls.length) throw new Error('缺少下载地址：' + artifact.path)
-  let last = 0
+  const update = trackFileProgress(baseDone)
   await downloadFromMirrors(urls, dest, {
     ...netOptions(job, source),
     sha1: artifact.sha1 || '',
     size: artifact.size || 0,
-    signal: job.signal,
+    signal,
     verify: getSettings().verify !== false,
     retries: Number(getSettings().retries) || 0,
-    onProgress: ({ received, total, cached }) => {
-      const delta = Math.max(0, Number(received) - last)
-      last = Number(received) || 0
-      baseDone.received += delta
+    onProgress: (progress) => {
+      update(progress)
       if (baseTotal.total > 0) {
         progressIn(job, from, to, baseDone.received / baseTotal.total, `${label} · ${Math.round((baseDone.received / 1048576) * 10) / 10} / ${Math.round((baseTotal.total / 1048576) * 10) / 10} MB`)
       }
-      job.bytes(baseDone.received, baseTotal.total)
-      if (cached && delta > 0) { /* cached files still count as complete */ }
+      job.bytes(baseDone.received, baseTotal.total, baseDone.restored)
     }
   })
 }
@@ -957,12 +961,13 @@ async function downloadLibraries(job, effective, paths, { source, from, to }) {
   const list = [...unique.values()]
   if (!list.length) return
   const total = list.reduce((sum, item) => sum + (Number(item.size) || 0), 0)
-  const counter = { received: 0 }
+  const counter = { received: 0, restored: 0, network: 0 }
   let done = 0
   job.phaseLabel('下载依赖库', `共有 ${list.length} 个库文件`)
-  await runPool(list, async (artifact) => {
+  const sampleUrls = list.flatMap((artifact) => artifactUrls(artifact, source))
+  await runPoolAdaptive(list, async (artifact, _index, signal) => {
     const dest = path.join(paths.librariesDir, ...String(artifact.path).split('/'))
-    await downloadOne(job, artifact, dest, { source, from, to, baseDone: counter, baseTotal: { total }, label: '依赖库' })
+    await downloadOne(job, artifact, dest, { source, from, to, baseDone: counter, baseTotal: { total }, label: '依赖库', signal })
     done++
     if (done % 40 === 0 || done === list.length) job.log(`依赖库 ${done}/${list.length}`)
     if (!total) progressIn(job, from, to, done / list.length, `依赖库 ${done}/${list.length}`)
@@ -971,7 +976,8 @@ async function downloadLibraries(job, effective, paths, { source, from, to }) {
     start: Math.max(8, Math.min(32, (Number(getSettings().concurrency) || 8) * 2)),
     max: 64,
     counter,
-    signal: job.signal
+    signal: job.signal,
+    canGrow: () => canGrowConcurrency(sampleUrls)
   })
   job.log(`依赖库准备完成（${list.length} 个）`, 'ok')
 }
@@ -983,33 +989,6 @@ async function linkOrCopy(source, target, signal) {
     await fsp.link(source, target)
   } catch {
     await fsp.copyFile(source, target)
-  }
-}
-
-/**
- * 素材下载前先测速：小文件的探测样本只反映延迟，这里拿最大的一个音频
- * （通常几 MB）同时探测 BMCL 与官方，选快的线路；日志写明结果，
- * 用户不用再猜「为什么一开始那么慢」。
- */
-async function probeAssetSource(job, entries, { source }) {
-  if ((source || getSettings().source) !== 'auto') return
-  const biggest = entries
-    .filter(([, value]) => Number(value?.size) >= 1024 * 1024)
-    .sort((a, b) => Number(b[1].size) - Number(a[1].size))[0]
-  const hash = String(biggest?.[1]?.hash || '')
-  if (!hash) return
-  const urls = assetObjectUrls(hash, { source })
-  if (urls.length < 2) return
-  try {
-    const result = await pickFastestSource(urls, { signal: job.signal })
-    if (!result.url) return
-    const speeds = result.speeds
-      .map(({ url, bps }) => `${hostOf(url)} ${bps > 0 ? formatBytes(bps) + '/s' : '未测出'}`)
-      .join(' · ')
-    job.log(`线路测速：${speeds}；资源优先走 ${hostOf(result.url)}`)
-  } catch (e) {
-    if (job.signal.aborted) throw e
-    job.log('线路测速失败，继续按默认顺序下载：' + e.message, 'warn')
   }
 }
 
@@ -1045,24 +1024,28 @@ async function downloadAssets(job, root, inst, effective, { source, from, to }) 
   const index = await loadInstallAssetIndex(job, root, info, source)
   if (!index?.objects) throw new Error('资源索引格式无效')
   const entries = Object.entries(index.objects)
-  const total = entries.reduce((sum, [, value]) => sum + (Number(value.size) || 0), 0)
-  const counter = { received: 0 }
+  const unique = new Map()
+  for (const [name, value] of entries) {
+    if (!unique.has(value.hash)) unique.set(value.hash, [name, value])
+  }
+  const objects = [...unique.values()]
+  const total = objects.reduce((sum, [, value]) => sum + (Number(value.size) || 0), 0)
+  const counter = { received: 0, restored: 0, network: 0 }
   let done = 0
   let lastLog = 0
-  job.phaseLabel('下载资源文件', `${entries.length} 个资源，约 ${Math.round(total / 1048576)} MB`)
+  job.phaseLabel('下载资源文件', `${objects.length} 个资源，约 ${Math.round(total / 1048576)} MB`)
   // 素材是几十 KB 的小文件，瓶颈是「每条连接的吞吐 × 连接数」，不是单文件带宽：
   // 起并发 = 用户并发 ×4（16–64），整体速度低于 2.5 MB/s 时自动加到 96 条；
   // 镜像限流（429）期间暂停加连接并小幅回退，避免越压越限流。
   const settings = getSettings()
   const startConcurrency = Math.max(16, Math.min(64, (Number(settings.concurrency) || 8) * 4))
   // 整批素材共享同一组主机；采样时读取最新的线路状态。
-  const sampleHash = String(entries[0]?.[1]?.hash || '')
+  const sampleHash = String(objects[0]?.[1]?.hash || '')
   const sampleUrls = sampleHash ? assetObjectUrls(sampleHash, { source }) : []
-  await probeAssetSource(job, entries, { source })
-  await runPoolAdaptive(entries, async ([name, value], _index, signal) => {
+  await runPoolAdaptive(objects, async ([name, value], _index, signal) => {
     const hash = String(value.hash || '')
     const dest = path.join(root, 'assets', 'objects', hash.slice(0, 2), hash)
-    let last = 0
+    const update = trackFileProgress(counter)
     await downloadFromMirrors(assetObjectUrls(hash, { source }), dest, {
       ...netOptions(job, source),
       sha1: hash,
@@ -1070,19 +1053,17 @@ async function downloadAssets(job, root, inst, effective, { source, from, to }) 
       signal,
       verify: getSettings().verify !== false,
       retries: getSettings().retries || 0,
-      onProgress: ({ received }) => {
-        const delta = Math.max(0, Number(received) - last)
-        last = Number(received) || 0
-        counter.received += delta
-        if (total) progressIn(job, from, to, counter.received / total, `资源文件 ${done + 1}/${entries.length} · ${Math.round(counter.received / 1048576)} / ${Math.round(total / 1048576)} MB`)
-        job.bytes(counter.received, total)
+      onProgress: (progress) => {
+        update(progress)
+        if (total) progressIn(job, from, to, counter.received / total, `资源文件 ${done + 1}/${objects.length} · ${Math.round(counter.received / 1048576)} / ${Math.round(total / 1048576)} MB`)
+        job.bytes(counter.received, total, counter.restored)
       }
     }).catch((e) => { throw new Error(`资源 ${name}：${e.message}`) })
     done++
     const now = Date.now()
-    if (now - lastLog > 1500 || done === entries.length) {
+    if (now - lastLog > 1500 || done === objects.length) {
       lastLog = now
-      job.log(`资源文件 ${done}/${entries.length}`)
+      job.log(`资源文件 ${done}/${objects.length}`)
     }
   }, {
     start: startConcurrency,
@@ -1091,7 +1072,7 @@ async function downloadAssets(job, root, inst, effective, { source, from, to }) 
     signal: job.signal,
     canGrow: () => canGrowConcurrency(sampleUrls)
   })
-  job.log(`资源文件准备完成（${entries.length} 个）`, 'ok')
+  job.log(`资源文件准备完成（${objects.length} 个）`, 'ok')
 
   // Legacy asset layouts.
   if (index.virtual || index.map_to_resources) {
@@ -1128,11 +1109,11 @@ async function downloadLogging(job, root, version, { source }) {
   return dest
 }
 
-async function installVersionFiles(job, instId, root, versionId, { source, from, to }) {
+async function installVersionFiles(job, instId, root, versionId, { source, from, to, repair = false, loadedChain }) {
   const inst = findInstance(instId)
   if (!inst) throw new Error('实例不存在')
   job.phaseLabel('校验版本', versionId)
-  const chain = await loadVersionChain(root, versionId)
+  const chain = loadedChain || await loadVersionChain(root, versionId)
   const effective = chain.version
   const jarVersion = versionJarName(effective) || chain.rootId
   updateInstance(instId, { versionId, jarVersion })
@@ -1140,18 +1121,22 @@ async function installVersionFiles(job, instId, root, versionId, { source, from,
 
   const libFrom = from + (to - from) * 0.02
   const clientJar = path.join(root, 'versions', jarVersion, `${jarVersion}.jar`)
-  if (!fs.existsSync(clientJar)) {
+  const hasClient = fs.existsSync(clientJar)
+  let clientInfo = repair ? chain.chain.find(entry => entry.id === jarVersion)?.downloads?.client : null
+  if (!hasClient && !clientInfo?.url) {
     // Very old versions or imported instances may need the client jar.
     const meta = await getVersionMeta(jarVersion, { source, signal: job.signal })
-    const info = meta?.downloads?.client
-    if (!info?.url) throw new Error('缺少客户端 JAR，且该版本没有下载地址')
-    job.log('补下载客户端 JAR：' + jarVersion)
+    clientInfo = meta?.downloads?.client
+    if (!clientInfo?.url) throw new Error('缺少客户端 JAR，且该版本没有下载地址')
+  }
+  if (clientInfo?.url) {
+    job.log((hasClient ? '校验客户端 JAR：' : '补下载客户端 JAR：') + jarVersion)
     // 与其它下载阶段使用同一套计数：detail、received/total 都来自本次下载。
     job.phaseLabel('下载客户端 JAR', jarVersion)
-    await downloadFromMirrors(candidateUrls(info.url, { source }), clientJar, {
+    await downloadFromMirrors(candidateUrls(clientInfo.url, { source }), clientJar, {
       ...netOptions(job, source),
-      sha1: info.sha1, size: info.size, signal: job.signal,
-      verify: getSettings().verify !== false, retries: getSettings().retries || 0,
+      sha1: clientInfo.sha1, size: clientInfo.size, signal: job.signal,
+      verify: repair || getSettings().verify !== false, retries: getSettings().retries || 0,
       onProgress: ({ received, total }) => {
         const totalBytes = Number(total) || 0
         if (totalBytes > 0) {
@@ -1518,24 +1503,26 @@ export function startModUpdates(instanceId, items = []) {
   })
   runJob(job, async () => {
     const total = list.reduce((sum, item) => sum + (Number(item.size) || 0), 0)
-    let doneBytes = 0
+    const counter = { received: 0, restored: 0, network: 0 }
+    let done = 0
     job.log(`准备整批更新 ${list.length} 个模组`)
+    job.phaseLabel('下载更新', `共有 ${list.length} 个模组`)
     await applyModUpdate(inst, list, {
       signal: job.signal,
+      concurrency: Math.max(1, Math.min(8, Number(getSettings().concurrency) || 8)),
       onCommit: () => job.phaseLabel('替换模组', '所有更新文件已通过校验'),
-      download: async (item, target, index) => {
-        job.phaseLabel('下载更新', `${index + 1}/${list.length} · ${item.name || item.relPath}`)
-        let last = 0
+      download: async (item, target, _index, signal) => {
+        const update = trackFileProgress(counter)
         await downloadFromMirrors([item.url], target, {
-          ...netOptions(job), sha1: item.sha1, size: Number(item.size) || 0, signal: job.signal,
+          ...netOptions(job), sha1: item.sha1, size: Number(item.size) || 0, signal,
           verify: true, retries: Number(getSettings().retries) || 0,
-          onProgress: ({ received }) => {
-            doneBytes += Math.max(0, received - last)
-            last = received
-            progressIn(job, 0, 98, total ? doneBytes / total : index / list.length, `下载更新 ${index + 1}/${list.length}`)
-            job.bytes(doneBytes, total)
+          onProgress: (progress) => {
+            update(progress)
+            progressIn(job, 0, 98, total ? counter.received / total : done / list.length, `下载更新 ${done}/${list.length}`)
+            job.bytes(counter.received, total, counter.restored)
           }
         })
+        done++
       }
     })
     job.committed = true
@@ -1554,18 +1541,40 @@ export function clearFinishedJobs() {
   return removed
 }
 
-export function startRepair(instanceId) {
+export function startRepair(instanceId, { source = '' } = {}) {
   const inst = findInstance(instanceId)
   if (!inst) throw new Error('实例不存在')
+  if (inst.installing || activeJobs().some(job => job.instanceId === instanceId && ['install', 'repair', 'pack'].includes(job.type))) {
+    throw new Error('此实例已有安装或修复任务，请在下载中心查看')
+  }
+  if (isPackIncomplete(inst)) {
+    if (source) return startPackInstall({ source, resumeInstanceId: instanceId })
+    const { file, origin } = inst.pendingPack || {}
+    if (origin) return startOnlinePackInstall(origin, { resumeInstanceId: instanceId })
+    if (file && fs.existsSync(file)) return startPackInstall({ source: file, resumeInstanceId: instanceId })
+    const error = new Error('请选择原整合包文件，启动器会继续安装此实例')
+    error.code = 'PACK_ARCHIVE_REQUIRED'
+    throw error
+  }
   if (!inst.versionId) throw new Error('实例没有版本 ID')
+  const paths = instancePaths(inst)
   // 修复的是已有实例，不要置 installing：那会让它在修复期间从侧栏消失。
   const job = new InstallJob({ type: 'repair', instanceId, name: inst.name, mc: inst.mc, loader: inst.loader, loaderVersion: inst.loaderVersion })
   runJob(job, async () => {
     job.log('开始检查并修复文件')
-    await installVersionFiles(job, instanceId, inst.baseDir || inst.root || launcherRoot(), inst.versionId, {
-      source: getSettings().source,
-      from: 0,
-      to: 100
+    await withRootInstallLock(paths.baseDir, job, async () => {
+      let chain
+      try {
+        chain = await loadVersionChain(paths.baseDir, inst.versionId)
+      } catch (error) {
+        if (inst.external) throw new Error('外部实例的版本清单无法读取，请通过原启动器恢复：' + error.message)
+        job.log('版本清单无法读取，重新准备此实例的运行环境', 'warn')
+        await installInstanceCoreUnlocked(job, instanceId)
+        return
+      }
+      await installVersionFiles(job, instanceId, paths.baseDir, inst.versionId, {
+        source: getSettings().source, from: 0, to: 100, repair: true, loadedChain: chain
+      })
     })
   })
   return { job: job.public(), instance: publicInstance(findInstance(instanceId)) }
@@ -1586,20 +1595,11 @@ function loaderFromDependencies(dependencies = {}) {
   return { loader: 'vanilla', loaderVersion: '' }
 }
 
-function loaderFromCurseForge(manifest) {
-  const mc = manifest?.minecraft?.version || ''
-  const modLoaders = Array.isArray(manifest?.minecraft?.modLoaders) ? manifest.minecraft.modLoaders : []
-  const primary = modLoaders.find((item) => item.primary) || modLoaders[0]
-  if (!primary?.id) return { mc, loader: 'vanilla', loaderVersion: '' }
-  const match = /^(forge|fabric|neoforge|quilt)-(.+)$/i.exec(primary.id)
-  if (!match) return { mc, loader: 'vanilla', loaderVersion: '' }
-  return { mc, loader: match[1].toLowerCase(), loaderVersion: match[2] }
-}
-
 function packKindLabel(kind) {
   if (kind === 'modrinth') return 'Modrinth'
   if (kind === 'curseforge') return 'CurseForge'
   if (kind === 'toolbox') return 'MC Toolbox'
+  if (kind === 'multimc') return 'MultiMC / Prism'
   return '未知'
 }
 
@@ -1621,10 +1621,17 @@ export async function readPackMeta(file) {
   if (!looksLikeZip(source)) throw new Error('整合包不是有效的 ZIP 文件，可能已损坏')
   let entries = {}
   const stats = {}
-  try { entries = await readJarEntries(source, ['modrinth.index.json', 'manifest.json'], { maxBytes: 24 * 1024 * 1024, stats, includeDirectory: true }) } catch {}
+  try {
+    entries = await readJarEntries(source, ['modrinth.index.json', 'manifest.json', 'mmc-pack.json', 'instance.cfg',
+      '*/mmc-pack.json', '*/instance.cfg'], { maxBytes: 24 * 1024 * 1024, stats, includeDirectory: true })
+  } catch {}
   const meta = parsePackMeta(source, entries, stats)
   const space = estimatePackContents(meta, stats.directory)
-  return { ...meta, space, ...packOverrides(meta, stats.directory, overrideDirs(meta.overrides)) }
+  const fingerprint = crypto.createHash('sha256')
+  for (const [name, entry] of [...stats.directory].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)) {
+    fingerprint.update(JSON.stringify([name, entry.size, entry.crc32]) + '\n')
+  }
+  return { ...meta, space, fingerprint: fingerprint.digest('hex'), ...packOverrides(meta, stats.directory, overrideDirs(meta.overrides, meta.kind)) }
 }
 
 function parsePackMeta(source, entries, stats) {
@@ -1647,29 +1654,7 @@ function parsePackMeta(source, entries, stats) {
   if (entries['manifest.json']) {
     const manifest = parsePackJson(entries['manifest.json'].toString('utf8'), 'manifest.json')
     if (manifest.manifestType === 'mc-toolbox') {
-      // MC Toolbox 导出的通用 ZIP：用 manifest.minecraft / manifest.files 还原
-      // 一份与 mrpack 等价的 index，后续下载 / 覆盖文件流程可以直接复用。
-      const minecraft = manifest.minecraft && typeof manifest.minecraft === 'object' ? manifest.minecraft : {}
-      const runtime = loaderFromCurseForge({
-        minecraft: { ...minecraft, version: String(minecraft.version || '') }
-      })
-      const files = Array.isArray(manifest.files) ? manifest.files : []
-      const dependencies = { minecraft: String(runtime.mc || '') }
-      if (runtime.loader !== 'vanilla' && runtime.loaderVersion) {
-        const dependencyKey = runtime.loader === 'fabric'
-          ? 'fabric-loader'
-          : runtime.loader === 'quilt' ? 'quilt-loader' : runtime.loader
-        dependencies[dependencyKey] = runtime.loaderVersion
-      }
-      const index = {
-        formatVersion: Number(manifest.formatVersion) || 1,
-        game: 'minecraft',
-        versionId: String(manifest.versionId || runtime.mc || ''),
-        name: String(manifest.name || ''),
-        summary: String(manifest.summary || ''),
-        files,
-        dependencies
-      }
+      const { runtime, index } = toolboxPackIndex(manifest)
       return {
         kind: 'toolbox',
         manifest,
@@ -1695,11 +1680,30 @@ function parsePackMeta(source, entries, stats) {
     }
   }
   if (!stats.zip) throw new Error('无法读取整合包目录：文件可能未下载完整或已损坏')
-  throw new Error('无法识别整合包：缺少 modrinth.index.json 或 manifest.json')
+  const names = [...stats.directory.keys()].map(name => name.replace(/\\/g, '/'))
+  const manifests = Object.entries(entries).filter(([name, raw]) => raw && /(?:^|[\\/])mmc-pack\.json$/i.test(name))
+  const rootManifest = manifests.find(([name]) => name === 'mmc-pack.json')
+  if (!rootManifest && manifests.length > 1) throw new Error('压缩包里有多个 MultiMC 实例，请分别打包后安装')
+  const selected = rootManifest || manifests[0]
+  if (selected) {
+    const [file, raw] = selected
+    const prefix = file.replace(/\\/g, '/').replace(/mmc-pack\.json$/i, '')
+    if (prefix && normalizeOverridesDir(prefix) + '/' !== prefix) throw new Error('MultiMC 实例目录无效')
+    if (names.some(name => ['patches', 'jarmods'].some(folder => name.startsWith(prefix + folder + '/') && !name.endsWith('/')))) {
+      throw new Error('MultiMC 实例包含自定义 patches 或 jarmods，无法用标准安装器重建')
+    }
+    const runtime = multiMcRuntime(parsePackJson(raw.toString('utf8'), 'mmc-pack.json'))
+    const cfg = Object.entries(entries).find(([name]) => name.replace(/\\/g, '/') === prefix + 'instance.cfg')?.[1]
+    const overrides = MULTIMC_GAME_DIRS.map(dir => prefix + dir).find(dir => names.some(name => name.startsWith(dir + '/')))
+      || prefix + '.minecraft'
+    return { kind: 'multimc', ...runtime, overrides, name: multiMcInstanceName(cfg?.toString('utf8')) || path.basename(source, path.extname(source)) }
+  }
+  throw new Error('无法识别整合包：缺少 modrinth.index.json、manifest.json 或 mmc-pack.json')
 }
 
 const PACK_METADATA = new Set(['manifest.json', 'modlist.html', 'modrinth.index.json'])
-function overrideDirs(overrides) {
+function overrideDirs(overrides, kind) {
+  if (kind === 'multimc') return [normalizeOverridesDir(overrides)]
   return [...new Set(['overrides', 'client-overrides', normalizeOverridesDir(overrides)])]
 }
 
@@ -1711,7 +1715,7 @@ function estimatePackContents(meta, directory) {
     if (Number.isSafeInteger(file?.fileSize) && file.fileSize >= 0) downloadBytes += file.fileSize
     else unknownFiles++
   }
-  const prefixes = overrideDirs(meta.overrides).map(dir => dir + '/')
+  const prefixes = overrideDirs(meta.overrides, meta.kind).map(dir => dir + '/')
   let unpackBytes = 0
   let overrideBytes = 0
   let rootBytes = 0
@@ -1719,7 +1723,7 @@ function estimatePackContents(meta, directory) {
   for (const [raw, entry] of directory) {
     const name = raw.replace(/\\/g, '/')
     unpackBytes += entry.size
-    if (prefixes.some(prefix => name.startsWith(prefix))) {
+    if (prefixes.some(prefix => name.startsWith(prefix) && (meta.kind !== 'multimc' || MULTIMC_CONTENT.has(name.slice(prefix.length).split('/')[0])))) {
       foundOverrides = true
       overrideBytes += entry.size
     }
@@ -1740,7 +1744,7 @@ async function checkPackSpace(directory, requiredBytes, label) {
 export async function copyPackOverrides(tempDir, gameDir, kind, job, { overrides = 'overrides' } = {}) {
   // 客户端实例只解压 overrides / client-overrides；server-overrides 属于服务端，
   // 装进客户端会让服务端专用模组/配置污染实例。
-  const dirs = overrideDirs(overrides)
+  const dirs = overrideDirs(overrides, kind)
   let copied = 0
   const copyEntry = async (source, target) => {
     job.signal.throwIfAborted()
@@ -1760,7 +1764,11 @@ export async function copyPackOverrides(tempDir, gameDir, kind, job, { overrides
     if (!insideDir(tempDir, full)) continue
     if (fs.existsSync(full)) {
       foundOverride = true
-      await copyEntry(full, gameDir)
+      if (kind === 'multimc') {
+        for (const name of await fsp.readdir(full)) {
+          if (MULTIMC_CONTENT.has(name)) await copyEntry(path.join(full, name), path.join(gameDir, name))
+        }
+      } else await copyEntry(full, gameDir)
     }
   }
   // CurseForge 有时把内容直接放在压缩包根目录；Modrinth / mc-toolbox 的根目录
@@ -1791,74 +1799,44 @@ async function downloadModrinthPackFiles(job, index, gameDir, { from, to, phase 
   }
   const total = files.reduce((sum, item) => sum + (Number(item.fileSize) || 0), 0)
   let done = 0
-  const counter = { received: 0 }
-  await runPool(files, async (item) => {
-    job.signal.throwIfAborted()
+  const counter = { received: 0, restored: 0, network: 0 }
+  const sampleUrls = files.flatMap((item) => Array.isArray(item.downloads) ? item.downloads : [])
+  await runPoolAdaptive(files, async (item, _index, signal) => {
     const rel = String(item.path || '').replace(/\\/g, '/').replace(/^\/+/, '')
     if (!rel || rel.split('/').some((part) => part === '..')) throw new Error('整合包包含非法路径：' + item.path)
     const target = path.join(gameDir, ...rel.split('/'))
     const hashes = item.hashes || {}
-    const algorithm = hashes.sha512 ? 'sha512' : hashes.sha1 ? 'sha1' : ''
-    if (!algorithm) throw new Error('整合包文件缺少校验值：' + rel)
+    if (!hashes.sha512 && !hashes.sha1) throw new Error('整合包文件缺少校验值：' + rel)
     const urls = Array.isArray(item.downloads) ? item.downloads : []
     if (!urls.length) throw new Error('整合包文件缺少下载地址：' + rel)
-    let last = 0
-    const hash = hashes[algorithm]
-    // fetchToFile 不认 sha512，这里下载完自己再算一次，sha1 也走同一套逻辑，
-    // 保证任何算法下都以哈希为准。
-    const targetTemp = target
-    let lastError = null
-    for (const [index, url] of urls.entries()) {
-      if (index) job.recordSource(mirrorFallback(urls[index - 1], url, lastError))
-      // 同一地址最多试两次：第一次内容不符（旧缓存/覆盖文件）时删掉再下一次。
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        try {
-          // 这里不传 size：清单里的 fileSize 只用来显示进度。真实校验交给
-          // 下面的 sha1/sha512，否则清单大小与 CDN 文件差几个字节会误报失败。
-          await fetchToFile(url, targetTemp, {
-            // fileSize 只用于「要不要分段」和显示进度，不参与长度校验：
-            // 真实一致性由下面的 sha1 / sha512 决定。
-            expectedSize: Number(item.fileSize) || 0,
-            ...netOptions(job),
-            signal: job.signal,
-            verify: false,
-            retries: getSettings().retries || 0,
-            onProgress: ({ received }) => {
-              const delta = Math.max(0, received - last)
-              last = received
-              counter.received += delta
-              if (total) progressIn(job, from, to, counter.received / total, `${noun} ${done + 1}/${files.length} · ${path.basename(rel)}`)
-              job.bytes(counter.received, total)
-            }
-          })
-          const digest = crypto.createHash(algorithm)
-          for await (const chunk of fs.createReadStream(targetTemp)) digest.update(chunk)
-          if (digest.digest('hex').toLowerCase() !== String(hash).toLowerCase()) {
-            // 删掉坏文件（可能是覆盖文件或旧缓存），同一地址再下一次；
-            // 单地址整合包不会因此一次就判死。
-            await fsp.rm(targetTemp, { force: true }).catch(() => {})
-            throw new Error('哈希校验失败')
-          }
-          lastError = null
-          break
-        } catch (e) {
-          if (job.signal.aborted) throw e
-          lastError = e
-          // 只有"文件内容不对"值得在同一地址重试；网络/404 直接换下一个镜像。
-          if (!/哈希校验失败/.test(e.message) || attempt >= 2) break
+    const update = trackFileProgress(counter)
+    try {
+      await downloadFromMirrors(urls, target, {
+        ...netOptions(job),
+        // 清单大小仅作进度和分段提示，文件一致性以哈希为准。
+        expectedSize: Number(item.fileSize) || 0,
+        hashes,
+        signal,
+        verify: true,
+        retries: Math.max(1, Number(getSettings().retries) || 0),
+        onProgress: (progress) => {
+          update(progress)
+          if (total) progressIn(job, from, to, counter.received / total, `${noun} ${done + 1}/${files.length} · ${path.basename(rel)}`)
+          job.bytes(counter.received, total, counter.restored)
         }
-      }
-      if (!lastError) break
+      })
+    } catch (error) {
+      if (signal.aborted) throw error
+      throw new Error(`整合包文件 ${rel} 下载失败：${error.message}`, { cause: error })
     }
-    if (lastError) throw new Error(`整合包文件 ${rel} 下载失败：${lastError.message}`)
     done++
     if (done % 10 === 0 || done === files.length) job.log(`${noun} ${done}/${files.length}`)
   }, {
-    // Modrinth 整合包动辄几百个小文件：起并发 8–24，整体慢时自动加到 64 条。
     start: Math.max(8, Math.min(24, Number(getSettings().concurrency) || 8)),
     max: 64,
     counter,
-    signal: job.signal
+    signal: job.signal,
+    canGrow: () => canGrowConcurrency(sampleUrls)
   })
   job.log(`${noun}下载完成（${files.length} 个）`, 'ok')
   return done
@@ -1867,7 +1845,7 @@ async function downloadModrinthPackFiles(job, index, gameDir, { from, to, phase 
 /** 把需要手动补齐的文件写进实例目录，重启后任务日志没了也还能查。 */
 async function writeMissingFilesList(gameDir, blocked) {
   if (!Array.isArray(blocked) || !blocked.length) return
-  const file = path.join(gameDir, '.mc-toolbox-missing-files.txt')
+  const file = path.join(gameDir, PACK_MISSING_FILES)
   const lines = [
     '# 作者禁止第三方启动器自动下载的文件；补齐后可以删除本文件。',
     '# 文件名\t目录\t项目/文件编号\t网页地址',
@@ -1942,6 +1920,15 @@ async function extractPackOverrides(job, file, tempRoot, paths, meta, { from, to
   job.log(`覆盖文件已复制（${copied} 个）`)
 }
 
+function matchesLegacyPendingPack(inst, meta) {
+  if (!isPackIncomplete(inst) || meta.kind !== 'curseforge' || meta.mc !== inst.mc ||
+      meta.loader !== inst.loader || meta.loaderVersion !== inst.loaderVersion) return false
+  const lines = fs.readFileSync(path.join(instancePaths(inst).gameDir, PACK_MISSING_FILES), 'utf8').split(/\r?\n/)
+  const missing = lines.map(line => line.split('\t')[2]).filter(id => /^\d+\/\d+$/.test(id))
+  const ids = new Set(meta.manifest.files.map(item => item.projectID + '/' + item.fileID))
+  return missing.length > 0 && missing.every(id => ids.has(id))
+}
+
 /**
  * 整合包安装公共流程：识别清单 → 创建实例 → 安装加载器 → 下载清单文件 /
  * 解压覆盖文件 → 写入完成标记。startPackInstall 与 startOnlinePackInstall
@@ -1988,13 +1975,31 @@ async function runPackInstall(job, options = {}) {
   job.log(`识别为 ${packKindLabel(meta.kind)} 整合包 · ${meta.name}`)
   if (!meta.mc) throw new Error('整合包没有声明 Minecraft 版本')
   await checkPackSpace(tempRoot, meta.space.requiredBytes, '整合包安装')
+  job.signal.throwIfAborted()
+  const previous = options.resumeInstanceId ? findInstance(options.resumeInstanceId) : options.resumeMatching
+    ? listInstances({ includeInstalling: true, includePaths: false }).find(item =>
+      item.pendingPack && item.pendingPack.fingerprint === meta.fingerprint && path.relative(item.root, launcherRoot()) === '')
+    : null
+  const matches = previous?.pendingPack ? previous.pendingPack.fingerprint === meta.fingerprint
+    : previous && matchesLegacyPendingPack(previous, meta)
+  if (options.resumeInstanceId && !matches) {
+    throw new Error('所选整合包与待续装的实例不匹配')
+  }
+  if (previous?.installing || (previous && activeJobs().some(other => other.id !== job.id && other.instanceId === previous.id))) {
+    throw new Error('该整合包已有安装任务，请在下载中心查看')
+  }
   job.log(`整合包清单需下载 ${formatBytes(meta.space.downloadBytes)}，解压暂存 ${formatBytes(meta.space.unpackBytes)}，覆盖文件约 ${formatBytes(meta.space.overrideBytes)}${meta.space.unknownFiles ? '，另有 ' + meta.space.unknownFiles + ' 个文件大小未知' : ''}；基础游戏另计`)
-  const instName = String(name || meta.name || '整合包').trim()
+  const instName = String(previous?.name || name || meta.name || '整合包').trim()
   job.mc = meta.mc
   job.loader = meta.loader
   job.loaderVersion = meta.loaderVersion
   job.name = instName
-  const inst = createInstance({
+  const pendingPack = {
+    fingerprint: meta.fingerprint,
+    file: options.keepSourcePath ? path.resolve(file) : previous?.pendingPack?.file || '',
+    origin: job.packOrigin || previous?.pendingPack?.origin || null
+  }
+  const inst = previous ? updateInstance(previous.id, { pendingPack, installing: true }) : createInstance({
     name: instName,
     mc: meta.mc,
     loader: meta.loader,
@@ -2006,11 +2011,13 @@ async function runPackInstall(job, options = {}) {
     javaPath,
     group,
     versionId: meta.mc,
-    installing: true
+    installing: true,
+    pendingPack
   })
   job.instanceId = inst.id
-  job.createdInstanceId = inst.id
-  job.log(`已创建实例：${inst.name}（${meta.mc} · ${meta.loader}${meta.loaderVersion ? ' ' + meta.loaderVersion : ''}）`)
+  if (!previous) job.createdInstanceId = inst.id
+  if (pendingPack.origin) job.packOrigin = pendingPack.origin
+  job.log(`${previous ? '继续安装实例' : '已创建实例'}：${inst.name}（${meta.mc} · ${meta.loader}${meta.loaderVersion ? ' ' + meta.loaderVersion : ''}）`)
   try {
     await fsp.mkdir(tempRoot, { recursive: true })
   } catch (e) {
@@ -2038,6 +2045,7 @@ async function runPackInstall(job, options = {}) {
   const downloadContents = async () => {
     // 基础运行环境此时已占用实际磁盘空间，再核对整包剩余文件。
     await checkPackSpace(paths.gameDir, meta.space.requiredBytes, '整合包内容')
+    if (meta.kind === 'multimc') return
     if (meta.kind === 'modrinth' || meta.kind === 'toolbox') {
       await downloadModrinthPackFiles(job, meta.index, paths.gameDir, {
         from: downloadRange[0],
@@ -2091,22 +2099,23 @@ async function runPackInstall(job, options = {}) {
   job.set(finishProgress, '整合包安装完成，正在收尾…')
   if (finalPhase) job.phaseLabel(finalPhase, '整合包安装完成')
   job.log('整合包内容安装完成', 'ok')
-  updateInstance(inst.id, { installing: false, installedAt: Date.now() })
+  if (!job.completionNote) await fsp.rm(path.join(paths.gameDir, PACK_MISSING_FILES), { force: true }).catch(() => {})
+  updateInstance(inst.id, { installing: false, installedAt: Date.now(), pendingPack: null })
   // 从这里开始只剩清理缓存：之后的取消/失败都不能再删这个已经装好的实例。
   job.committed = true
   job.log('完成的实例：' + inst.name, 'ok')
 }
 
-export function startPackInstall({ source, name = '', memory = {}, minMemory, javaPath = '', group = '', uploaded = false, packKey = '' }) {
+export function startPackInstall({ source, name = '', memory = {}, minMemory, javaPath = '', group = '', uploaded = false, packKey = '', resumeInstanceId = '' }) {
   if (!source) throw new Error('缺少整合包路径')
   const importKey = packImportKey(source, packKey)
   const active = findActivePackJob(activeJobs(), importKey)
   if (active) {
     throw new Error(`该整合包正在安装中${active.name ? '：' + active.name : ''}，请等待完成后再试；进度可在「下载中心」查看。`)
   }
-  const job = new InstallJob({ type: 'pack', name: name || path.basename(source), mc: '', loader: 'vanilla' })
+  const job = new InstallJob({ type: 'pack', instanceId: resumeInstanceId, name: name || path.basename(source), mc: '', loader: 'vanilla' })
   job.packKey = importKey
-  const tempRoot = path.join(launcherRoot(), 'cache', 'packs', job.id)
+  const tempRoot = path.join((resumeInstanceId && findInstance(resumeInstanceId)?.root) || launcherRoot(), 'cache', 'packs', job.id)
   job.cleanup = async () => {
     await fsp.rm(tempRoot, { recursive: true, force: true }).catch(() => {})
     if (uploaded) await fsp.rm(path.dirname(source), { recursive: true, force: true }).catch(() => {})
@@ -2120,6 +2129,9 @@ export function startPackInstall({ source, name = '', memory = {}, minMemory, ja
       javaPath,
       group,
       tempRoot,
+      resumeInstanceId,
+      resumeMatching: true,
+      keepSourcePath: !uploaded,
       source: getSettings().source,
       // 先按清单下载、再解压 overrides：覆盖文件必须最后落地，否则清单里与
       // overrides 同路径的文件会被判定「哈希校验失败」，安装直接失败。
@@ -2150,7 +2162,7 @@ export function startOnlinePackInstall({
   openWhenDone = false,
   apiKey = '',
   fetcher = null
-} = {}, { review, afterContents } = {}) {
+} = {}, { review, afterContents, resumeInstanceId = '' } = {}) {
   const packSource = String(source || '').trim().toLowerCase()
   if (packSource !== 'modrinth' && packSource !== 'curseforge') {
     throw new Error('不支持的整合包来源：' + (source || '（空），请选择 Modrinth 或 CurseForge'))
@@ -2165,11 +2177,11 @@ export function startOnlinePackInstall({
     throw error
   }
 
-  const job = new InstallJob({ type: 'pack', name: name || '在线整合包', mc: '', loader: 'vanilla', openWhenDone })
+  const job = new InstallJob({ type: 'pack', instanceId: resumeInstanceId, name: name || '在线整合包', mc: '', loader: 'vanilla', openWhenDone })
   job.openWhenDone = openWhenDone === true
   job.phaseLabel('下载整合包', '等待开始…')
   job.set(null, '等待开始…', { indeterminate: true })
-  const cacheRoot = path.join(launcherRoot(), 'cache', 'packs', job.id)
+  const cacheRoot = path.join((resumeInstanceId && findInstance(resumeInstanceId)?.root) || launcherRoot(), 'cache', 'packs', job.id)
   job.cleanup = async () => {
     await fsp.rm(cacheRoot, { recursive: true, force: true }).catch(() => {})
   }
@@ -2197,6 +2209,8 @@ export function startOnlinePackInstall({
         },
         finalPhase: '完成',
         afterContents,
+        resumeInstanceId,
+        resumeMatching: !review,
         lockInstallPhase: true,
         prepare: async (task) => {
           task.phaseLabel('下载整合包', '正在解析整合包信息…')
@@ -2233,9 +2247,9 @@ export function startOnlinePackInstall({
             ...netOptions(task),
             maxBytes: Math.min(freeBytes ?? Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER),
             size,
-            sha1: pack.hashes?.sha1 || '',
+            hashes: pack.hashes,
             signal: task.signal,
-            verify: !!pack.hashes?.sha1,
+            verify: Boolean(pack.hashes?.sha1 || pack.hashes?.sha512),
             retries: settings.retries || 0,
             onProgress: ({ received, total, restored }) => {
               const totalBytes = size || Number(total) || 0
@@ -2250,13 +2264,7 @@ export function startOnlinePackInstall({
           const downloadedSize = (await fsp.stat(file)).size
           task.log(`整合包下载完成：${formatBytes(downloadedSize)}`, 'ok')
 
-          task.phaseLabel('校验整合包', '正在校验整合包完整性…')
-          task.set(null, pack.hashes?.sha512 ? '正在校验 SHA-512…' : '正在校验文件大小…', { indeterminate: true })
           if (pack.hashes?.sha512) {
-            const digest = await sha512File(file, task.signal)
-            if (digest.toLowerCase() !== String(pack.hashes.sha512).toLowerCase()) {
-              throw new Error('整合包 SHA-512 校验失败，文件可能下载不完整，请重试或更换下载源')
-            }
             task.log('SHA-512 校验通过', 'ok')
           } else if (pack.hashes?.sha1) {
             task.log('下载阶段已校验 SHA-1（接口未提供 SHA-512）', 'warn')

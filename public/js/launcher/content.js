@@ -1573,18 +1573,19 @@ async function mountWorlds(container, t) {
   }
   async function showBackups() {
     try {
-      const { backups } = await t.api.worldBackups(t.id)
+      const { backups, errors = [] } = await t.api.worldBackups(t.id)
       if (t.life.dead) return
       const modal = t.modal({
         title: '存档备份', size: 'lg',
-        body: backups.length ? h('div', { class: 'lp-list' }, ...backups.map(item => rowEl('',
+        body: h('div', {}, errors.length ? tip('有 ' + errors.length + ' 份备份的清单无法读取。') : null,
+          backups.length ? h('div', { class: 'lp-list' }, ...backups.map(item => rowEl('',
           mainEl(titleEl(item.world), metaEl([fmtDateTime(item.createdAt), fmtBytes(item.bytes), item.files + ' 个文件'])),
           btn('恢复为新世界', { size: 'sm', onClick: () => {
             if (busy) return
             modal.close()
             copySave(() => t.api.restoreWorldBackup(t.id, item.id), '正在恢复 ' + item.world, result => '已恢复到 ' + result.name)
           } })
-        ))) : tip('暂无备份。在世界卡片上选择「备份」即可创建。'),
+          ))) : tip('暂无可恢复的备份。在世界卡片上选择「备份」即可创建。')),
         buttons: [{ label: '关闭' }]
       })
     } catch (error) { t.toast('读取备份失败：' + error.message, 'err') }

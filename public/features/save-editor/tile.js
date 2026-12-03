@@ -675,9 +675,13 @@ function renderPlayerBox(inst) {
 function renderPlayerInto(inst, box) {
   const p = state.player
   const f = p.fields || {}
+  const worldPath = state.world.path
+  const playerKey = state.playerKey
 
   const hpIn = numInput(f.Health, { step: '0.5' })
   const mhIn = numInput(p.maxHealth, { step: '1' })
+  mhIn.disabled = p.maxHealth == null
+  if (mhIn.disabled) mhIn.title = '此存档未保存生命上限属性'
   const foodIn = numInput(f.foodLevel)
   const satIn = numInput(f.foodSaturationLevel, { step: '0.5' })
   const xpLvlIn = numInput(f.XpLevel)
@@ -730,7 +734,6 @@ function renderPlayerInto(inst, box) {
     onClick: async () => {
       const edits = {
         Health: Number(hpIn.value),
-        maxHealth: Number(mhIn.value),
         foodLevel: Number(foodIn.value),
         foodSaturationLevel: Number(satIn.value),
         XpLevel: Number(xpLvlIn.value) || 0,
@@ -744,16 +747,17 @@ function renderPlayerInto(inst, box) {
         mayfly: flyChk._input.checked,
         invulnerable: invChk._input.checked
       }
+      if (!mhIn.disabled && mhIn.value !== '') edits.maxHealth = Number(mhIn.value)
       const ok = inst.ctx
         ? await inst.ctx.confirm('将写入玩家数据并自动备份原文件，继续？', { danger: true, okText: '保存' })
         : false
       if (!ok) return
       btnSave.disabled = true
       try {
-        const r = await api.post('/api/saveeditor/player', { world: state.world.path, player: state.playerKey, edits })
+        const r = await api.post('/api/saveeditor/player', { world: worldPath, player: playerKey, edits })
         if (r.error) throw new Error(r.error)
         toast('玩家数据已保存（备份：' + playerBackupName(r.backup) + '）', 'ok')
-        loadPlayer()
+        if (state.world?.path === worldPath && state.playerKey === playerKey) loadPlayer()
       } catch (e) {
         toast('保存失败：' + e.message, 'err')
       } finally {

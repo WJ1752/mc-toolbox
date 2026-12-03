@@ -61,6 +61,19 @@ test('哈希不匹配时仍然失败，并清掉半成品', async () => {
   await assert.rejects(fs.stat(target))
 })
 
+test('多种哈希均通过后才发布，失败保留旧文件', async () => {
+  const target = path.join(dir, 'mods', 'two-hashes.jar')
+  const sha512 = crypto.createHash('sha512').update(body).digest('hex')
+  await fs.writeFile(target, 'old file')
+  await assert.rejects(fetchToFile(`${base}/file`, target, {
+    hashes: { sha1: goodSha1, sha512: '0'.repeat(128) }
+  }), /SHA-512 校验失败/)
+  assert.equal(await fs.readFile(target, 'utf8'), 'old file')
+  const result = await fetchToFile(`${base}/file`, target, { hashes: { sha1: goodSha1, sha512 } })
+  assert.equal(result.cached, false)
+  assert.deepEqual(await fs.readFile(target), body)
+})
+
 test('没有哈希时保留长度校验，防止截断文件被当成完整文件', async () => {
   const target = path.join(dir, 'mods', 'truncated.jar')
   await assert.rejects(

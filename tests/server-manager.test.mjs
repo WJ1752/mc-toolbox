@@ -62,6 +62,11 @@ try {
   assert.equal(neo.plans[0].runtime.mc, '1.21.1')
   assert.ok(neo.plans[0].jvm.includes('-Dkeep=true'))
 
+  const yearly = path.join(root, 'yearly')
+  await jar(yearly, 'server.jar', '26.4-snapshot-5')
+  const yearlyInfo = await inspectServer(yearly)
+  assert.equal(yearlyInfo.plans[0].runtime.mc, '26.4-snapshot-5')
+
   const archive = path.join(root, 'server.zip')
   await fs.writeFile(archive, makeZip([['nested/server.jar', await fs.readFile(path.join(root, 'fabric/server.jar'))]]))
   const prep = prepareServer({ source: archive, destination: path.join(root, 'imports') })

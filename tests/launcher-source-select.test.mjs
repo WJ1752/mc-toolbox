@@ -49,7 +49,8 @@ test('429 只短暂降级：30 秒后恢复为「未知」，不会永久拉黑�
   assert.equal(canGrowConcurrency([BMCL, MOJANG], now), true)
   markRateLimited(BMCL, { now })
   assert.equal(knownSpeed(BMCL, now + 1000), 0)
-  assert.equal(canGrowConcurrency([BMCL, MOJANG], now + 1000), false)
+  assert.equal(canGrowConcurrency([BMCL], now + 1000), false)
+  assert.equal(canGrowConcurrency([BMCL, MOJANG], now + 1000), true)
   assert.equal(knownSpeed(BMCL, now + 31_000), null)
   assert.equal(canGrowConcurrency([BMCL, MOJANG], now + 31_000), true)
   // 限流期间排序把它放最后

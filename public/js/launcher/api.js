@@ -1,5 +1,6 @@
 // 启动器 API 客户端：所有 /api/launcher 请求集中在这里，页面模块不拼 URL。
 import { api } from '../core/api.js'
+import { readJobSnapshot } from '../core/jobs.js'
 
 const qs = (params = {}) => {
   const sp = new URLSearchParams()
@@ -48,10 +49,10 @@ export const launcherApi = {
   deleteInstance: (id) => api.del(`/api/launcher/instances/${encodeURIComponent(id)}`),
   duplicateInstance: (id, name = '') => api.post(`/api/launcher/instances/${encodeURIComponent(id)}/duplicate`, { name }),
   selectInstance: (id) => api.post(`/api/launcher/instances/${encodeURIComponent(id)}/select`),
-  repairInstance: (id) => api.post(`/api/launcher/instances/${encodeURIComponent(id)}/repair`),
+  repairInstance: (id, source = '') => api.post(`/api/launcher/instances/${encodeURIComponent(id)}/repair`, { source }),
 
   launch: (id, accountId = '', world) => api.post(`/api/launcher/instances/${encodeURIComponent(id)}/launch`, { accountId, world }),
-  stop: (id, force = true) => api.post(`/api/launcher/instances/${encodeURIComponent(id)}/stop`, { force }),
+  stop: (id, force = true, target) => api.post(`/api/launcher/instances/${encodeURIComponent(id)}/stop`, { force, target }),
   cancelLaunch: (id) => api.post(`/api/launcher/instances/${encodeURIComponent(id)}/launch/cancel`, {}),
   launchState: (id) => api.get(`/api/launcher/instances/${encodeURIComponent(id)}/status`),
   launchComparison: (id) => api.get(`/api/launcher/instances/${encodeURIComponent(id)}/launch-comparison`),
@@ -87,12 +88,12 @@ export const launcherApi = {
   loaderVersions: (loader, mc) => api.get(`/api/launcher/loaders/${encodeURIComponent(loader)}/versions${qs({ mc })}`),
   install: (payload) => api.post('/api/launcher/install', payload),
   estimateInstall: (payload) => api.post('/api/launcher/install/estimate', payload),
-  jobs: () => api.get('/api/launcher/jobs'),
+  jobs: (fresh = false) => readJobSnapshot('launcher', fresh),
   // 任务对象本身带 error 字段（失败原因），不能让它触发通用错误处理。
   job: (id, after = 0) => api.get(`/api/launcher/jobs/${encodeURIComponent(id)}${qs({ after })}`, { allowErrorField: true }),
   cancelJob: (id) => api.post(`/api/launcher/jobs/${encodeURIComponent(id)}/cancel`),
   clearJobs: () => api.post('/api/launcher/jobs/clear'),
-  communityJobs: () => api.get('/api/community/jobs'),
+  communityJobs: (fresh = false) => readJobSnapshot('community', fresh),
 
   java: (refresh = false, mc = '') => api.get('/api/launcher/java' + qs({ refresh: refresh ? 1 : '', mc })),
   requiredJava: (mc) => api.get('/api/launcher/java/required' + qs({ mc })),

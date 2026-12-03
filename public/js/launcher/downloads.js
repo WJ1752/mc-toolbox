@@ -390,7 +390,23 @@ function buildView(ctx, container) {
     const bar = progress(null, { className: 'lp-job-bar' })
     const installPath = packDownloadPath(job)
     const actions = h('div', { class: 'lp-row-actions' })
-    if (isActiveJob(job)) actions.appendChild(btn('取消', { size: 'xs', variant: 'danger', onClick: () => cancelCommunity(job) }))
+    if (isActiveJob(job) && job.meta?.source !== 'pack-converter') {
+      actions.appendChild(btn('取消', { size: 'xs', variant: 'danger', onClick: () => cancelCommunity(job) }))
+    }
+    if (job.canRetry) {
+      const retry = btn('重试', { size: 'xs', onClick: async () => {
+        retry.disabled = true
+        try {
+          await coreApi.post('/api/community/jobs/retry', { id: job.id })
+          await refreshAfterMutation()
+        } catch (error) {
+          ctx.toast('重试失败：' + error.message, 'err')
+        } finally {
+          retry.disabled = false
+        }
+      } })
+      actions.appendChild(retry)
+    }
     // 整合包下载完成后可以直接部署：带着本地文件跳到「新建实例 → 整合包」并自动开始安装。
     if (installPath) {
       actions.appendChild(btn('安装到新实例', {
@@ -483,17 +499,17 @@ function buildView(ctx, container) {
       launcherList.appendChild(h('div', { class: 'lp-tab-loading' }, spinner(12), '正在读取…'))
       communityList.appendChild(h('div', { class: 'lp-tab-loading' }, spinner(12), '正在读取…'))
     }
-    pending = loadJobs(pollEpoch).catch((error) => {
+    pending = loadJobs(pollEpoch, showLoading).catch((error) => {
       if (isVisible()) setError(error.message)
     }).finally(() => { pending = null })
     return pending
   }
 
-  async function loadJobs(epoch) {
+  async function loadJobs(epoch, fresh = false) {
     const results = await Promise.allSettled([
-      Promise.resolve().then(() => ctx.api.jobs()),
+      Promise.resolve().then(() => ctx.api.jobs(fresh)),
       Promise.resolve().then(() => typeof ctx.api.communityJobs === 'function'
-        ? ctx.api.communityJobs() : coreApi.get('/api/community/jobs')),
+        ? ctx.api.communityJobs(fresh) : coreApi.get('/api/community/jobs')),
       exportsSupported ? Promise.resolve().then(() => ctx.api.exports()) : null
     ])
     if (!isVisible() || epoch !== pollEpoch) return
@@ -501,20 +517,22 @@ function buildView(ctx, container) {
     if (exports.status === 'rejected' && (exports.reason?.status === 404 || /404/.test(exports.reason?.message || ''))) {
       exportsSupported = false
     }
-    const failure = results.slice(0, 2).find((result) => result.status === 'rejected')
-    if (failure) {
-      setError(failure.reason?.message || '读取任务列表失败')
-      for (const list of [launcherList, communityList]) {
-        if (list.firstElementChild?.classList.contains('lp-tab-loading')) list.replaceChildren()
-      }
-      return
-    }
     const jobTime = (job) => Number(job?.startedAt) || Number(job?.createdAt) || 0
-    launcherJobs = mergeLauncherJobs(launcher.value?.items, exports.value?.items, { hiddenExports: clearedExports })
-      .sort((a, b) => jobTime(b) - jobTime(a))
-    communityJobs = (Array.isArray(community.value?.items) ? community.value.items : [])
-      .slice().sort((a, b) => jobTime(b) - jobTime(a))
-    setError('')
+    if (launcher.status === 'fulfilled' || Array.isArray(exports.value?.items)) {
+      const installs = launcher.status === 'fulfilled' ? launcher.value?.items : launcherJobs.filter(job => job.type !== 'export')
+      const exported = exports.value?.items ?? launcherJobs.filter(job => job.type === 'export')
+      launcherJobs = mergeLauncherJobs(installs, exported, { hiddenExports: clearedExports })
+        .sort((a, b) => jobTime(b) - jobTime(a))
+    }
+    if (community.status === 'fulfilled') {
+      communityJobs = (Array.isArray(community.value?.items) ? community.value.items : [])
+        .slice().sort((a, b) => jobTime(b) - jobTime(a))
+    }
+    const failures = [
+      launcher.status === 'rejected' && '启动器任务：' + (launcher.reason?.message || '读取失败'),
+      community.status === 'rejected' && '资源下载：' + (community.reason?.message || '读取失败')
+    ].filter(Boolean)
+    setError(failures.join(' · '))
     paint()
   }
 

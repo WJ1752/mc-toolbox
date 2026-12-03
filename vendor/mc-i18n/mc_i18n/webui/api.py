@@ -54,7 +54,7 @@ from ..core.parsers import get_parser
 from ..core.pipeline import PipelineOptions, TranslationPipeline
 from ..core.placeholders import PlaceholderGuard
 from ..core.quests import translate_snbt
-from ..core.scanner import ScanOptions, scan
+from ..core.scanner import ScanCancelled, ScanOptions, scan
 from ..core import snapshot
 from ..utils import decode_bytes
 from . import state
@@ -134,12 +134,16 @@ def _api_scan(params: dict) -> dict:
             job.message = (f"扫描中… {done}/{total}"
                            if total > 0 else "扫描中…")
 
-        report = scan(pack, ScanOptions(
-            source_lang=str(params.get("source_lang", "en_us")),
-            target_lang=str(params.get("target_lang", "zh_cn")),
-            include_jars=bool(params.get("include_jars", True)),
-            progress_cb=_scan_progress,
-        ))
+        try:
+            report = scan(pack, ScanOptions(
+                source_lang=str(params.get("source_lang", "en_us")),
+                target_lang=str(params.get("target_lang", "zh_cn")),
+                include_jars=bool(params.get("include_jars", True)),
+                progress_cb=_scan_progress,
+                cancel_check=job.cancel_requested.is_set,
+            ))
+        except ScanCancelled:
+            return {"cancelled": True}
         # ScanReport 是 dataclass —— 转成 JSON 友好的 dict（只保留前端需要的字段）
         files = [{
             "path_in_pkg": f.path_in_pkg,
@@ -153,6 +157,8 @@ def _api_scan(params: dict) -> dict:
         job.progress = 93
         job.message = "清点任务书…"
         quest_files = _find_snbt(pack) if params.get("include_quests") else []
+        if job.cancel_requested.is_set():
+            return {"cancelled": True}
         return {
             "files": files,
             "stats": {
@@ -174,25 +180,13 @@ def _api_scan(params: dict) -> dict:
     return {"started": ok, "message": msg, "job": job}
 
 
-def _resolve_engine_name(params: dict, app) -> str:
-    """决定本次任务使用的引擎名（v0.3.7 单一真相源）。
-
-    优先级：显式请求参数 → config.yaml 的 engine.primary → 硬编码兜底 "demo"。
-
-    v0.3.7 之前这里写的是 ``params.get("engine") or "demo"``：只要前端没
-    带上 engine 字段（老版本页面、直接调 API、脚本化调用），就会静默落到
-    **演示引擎**——而演示引擎的输出是「前缀 + 原文」，等于完全没翻译，
-    用户却会看到一个"成功"的产物。真机事故（Linggango 整合包，70.4% 条目
-    带「【机翻·演示】」前缀）正是这个兜底值造成的。
-
-    现在把 config.yaml 的 ``engine.primary`` 提到兜底位，让"设置页选了什么
-    就跑什么"成立；仅当配置文件也缺失时才回落 demo（开发/试跑场景）。
-    """
+def _resolve_engine_name(params: dict, app, *, configured: bool) -> str:
+    """使用显式引擎或用户配置，首次运行默认使用谷歌翻译。"""
     explicit = str(params.get("engine") or "").strip()
     if explicit:
         return explicit
-    from_config = str(getattr(app.engine, "primary", "") or "").strip()
-    return from_config or "demo"
+    from_config = str(getattr(app.engine, "primary", "") or "").strip() if configured else ""
+    return from_config or "google"
 
 
 #: 界面上「已有中文处理」三态控件的合法取值（与 PipelineOptions 的两开关一一对应）
@@ -285,7 +279,7 @@ def _api_translate(params: dict) -> dict:
 
     cfg_path = _webui_config_path(pack)
     app = load_config(cfg_path if cfg_path.is_file() else None, pack).config
-    engine_name = _resolve_engine_name(params, app)
+    engine_name = _resolve_engine_name(params, app, configured=cfg_path.is_file())
 
     def job_fn(job: state._Job) -> dict:
         job.progress = 3
@@ -348,9 +342,7 @@ def _api_translate(params: dict) -> dict:
             job.eta_sec = eta
             job.eta_total_sec = _overall_eta(job, stage, eta)
 
-        # 主引擎不是 demo 时自动挂 demo 兜底：免费接口在部分网络环境不可达、
-        # 或密钥失效时，用户至少能拿到一份完整产物 + 明确的降级说明
-        fallback = ["demo"] if engine_name != "demo" else []
+        fallback = [] if engine_name == "demo" else None
         # v0.3.8：把界面的三态控件（skip/merge/overwrite）解析为两个布尔开关
         # （兼容旧前端只传 skip_existing 的历史调用，见 _resolve_existing_policy）
         skip_existing, merge_existing = _resolve_existing_policy(params)
@@ -366,7 +358,7 @@ def _api_translate(params: dict) -> dict:
 
             glossary=glossary,
             # "停止"按钮探针：批次间隙轮询，触发后撤销剩余批次
-            cancel_check=lambda: state._STATE.cancel_requested,
+            cancel_check=job.cancel_requested.is_set,
             # v0.3.3：真实进度回调（替代旧版"焊死 30%"的两段式假进度）
             progress_cb=_progress,
             # v0.3.8：逐条译文流 + 速率/预计用时（不替代上面的进度回调）
@@ -377,14 +369,15 @@ def _api_translate(params: dict) -> dict:
             job.message = "已手动停止（已翻部分已导出，重跑自动续翻）"
         job.progress = 95          # 导出回调区间 85~95 已走完 → 打包区间起点
         zip_path = None
-        if params.get("pack_zip"):
+        assets = result.output_dir / "assets" if result.output_dir else None
+        if params.get("pack_zip") and (result.files_ok or result.files_partial) and assets and assets.is_dir():
             job.message = "打包资源包…"
             pack_out = _resolve_pack_output(pack, {
                 "pack_out": params.get("pack_out"),
                 "target_lang": options.target_lang,
             })
             zip_path, _count = build_resource_pack_to(
-                pack / ".mc-i18n" / "translated",
+                result.output_dir,
                 pack_out,
                 pack_format=params.get("pack_format"),
                 mc_version=params.get("mc_version") or None,
@@ -411,17 +404,19 @@ def _api_translate(params: dict) -> dict:
             "api_calls": result.api_calls, "chars_sent": result.chars_sent,
             "duration_sec": round(result.duration_sec, 1),
             "cancelled": result.cancelled,
+            "demo": engine_name == "demo",
             "zip": str(zip_path) if zip_path else None,
         }
 
+    label = "演示翻译" if engine_name == "demo" else "翻译"
     ok, msg, job = state._STATE.start(
-        "translate", f"翻译 {pack.name}（{engine_name}）", job_fn)
+        "translate", f"{label} {pack.name}（{engine_name}）", job_fn)
     return {"started": ok, "message": msg, "job": job}
 
 
 def _api_cancel(params: dict) -> dict:
     """请求停止当前任务（停止 ≠ 丢弃：已翻部分照常导出，缓存支持续翻）。"""
-    ok, msg = state._STATE.request_cancel()
+    ok, msg = state._STATE.request_cancel(str(params.get("id") or "") or None)
     if not ok:
         raise ValueError(msg)
     return {"message": msg}
@@ -437,7 +432,7 @@ def _api_quests_translate(params: dict) -> dict:
     pack = _safe_pack(params)
     cfg_path = _webui_config_path(pack)
     app = load_config(cfg_path if cfg_path.is_file() else None, pack).config
-    engine_name = _resolve_engine_name(params, app)
+    engine_name = _resolve_engine_name(params, app, configured=cfg_path.is_file())
     # 任务书翻译同样合并内置 MC 标准术语（用户键优先覆盖）
     glossary = Glossary.load(_glossary_path(pack)).with_defaults()
     files = [f["path"] for f in _find_snbt(pack)]
@@ -467,7 +462,7 @@ def _api_quests_translate(params: dict) -> dict:
             new_text, ok, failed = translate_snbt(
                 text, batch, guard, glossary,
                 glossary_as_instructions=quest_glossary_instructions)
-            if ok and new_text != text:
+            if engine_name != "demo" and ok and new_text != text:
                 backup = path.with_suffix(path.suffix + ".bak")
                 if not backup.exists():          # 首次修改前备份原始文件
                     backup.write_bytes(path.read_bytes())
@@ -481,9 +476,10 @@ def _api_quests_translate(params: dict) -> dict:
             job.message = f"任务书 {idx + 1}/{len(files)}：{path.name}"
         if hasattr(engine, "close"):
             engine.close()
-        return {"files": len(files), "translated": total_ok, "failed": total_failed}
+        return {"files": len(files), "translated": total_ok, "failed": total_failed, "demo": engine_name == "demo"}
 
-    ok, msg, job = state._STATE.start("quests", f"任务书翻译 {pack.name}（{engine_name}）", job_fn)
+    label = "任务书演示（仅试跑）" if engine_name == "demo" else "任务书翻译"
+    ok, msg, job = state._STATE.start("quests", f"{label} {pack.name}（{engine_name}）", job_fn)
     return {"started": ok, "message": msg, "job": job}
 
 

@@ -1,7 +1,7 @@
 // Latency monitor — gauge cards, detail dialog and the expanded bench.
 import { h, clear, fmtAgo, fmtTime } from '/js/core/dom.js'
 import { api } from '/js/core/api.js'
-import { attachHostPortInput } from '/js/core/address.js'
+import { attachHostPortInput, formatHostPort } from '/js/core/address.js'
 import { openModal, confirmDialog } from '/js/core/modal.js'
 import { toast } from '/js/core/toast.js'
 import { TileGrid } from '/js/core/grid.js'
@@ -207,7 +207,7 @@ export default {
       if (!snap) return
       latest = snap
       const items = snap.items || []
-      const labels = items.map((it) => `${it.name} (${it.host}:${it.port})`)
+      const labels = items.map((it) => `${it.name} (${formatHostPort(it.host, it.port)})`)
       const opts = Array.from(sel.options)
       const sameOptions = opts.length === items.length && items.every((it, i) => opts[i].value === it.id && opts[i].textContent === labels[i])
       if (!sameOptions) {
@@ -499,12 +499,12 @@ function updateCard(card, m, index) {
   const lossVal = st.loss != null ? st.loss : m.stats && m.stats.loss != null ? m.stats.loss : null
 
   const dotEl = card.querySelector('.dot')
-  if (dotEl) dotEl.className = 'dot ' + (st.checking ? 'loading' : st.ok ? 'ok' : st.offline || !st.ok ? 'bad' : 'warn')
+  if (dotEl) dotEl.className = 'dot ' + monitorTone(m)
 
   // Edits to name / address / color show up on the next poll.
   const nameEl = card.querySelector('.mon-gauge-name')
   if (nameEl && nameEl.textContent !== m.name) nameEl.textContent = m.name
-  const tip = `${m.name} · ${m.host}:${m.port}`
+  const tip = `${m.name} · ${formatHostPort(m.host, m.port)}`
   if (card.title !== tip) card.title = tip
 
   const border = `3px solid ${m.color || colorOf(index)}`
@@ -520,8 +520,8 @@ function updateCard(card, m, index) {
   let unit = ''
   let kind = ''
   if (!st.ok) {
-    value = st.error ? '离线' : '--'
-    kind = 'result-bad'
+    value = st.offline ? '离线' : m.checking ? '探测中' : st.error ? '暂时失败' : '--'
+    kind = st.offline ? 'result-bad' : st.error ? 'result-warn' : ''
   } else if (metric === 'players') {
     value = players ? `${players.online ?? '-'}/${players.max ?? '-'}` : '--'
     unit = players ? '人' : ''
@@ -545,7 +545,7 @@ function updateCard(card, m, index) {
 
   const sub = st.ok
     ? `${players?.online ?? '-'}/${players?.max ?? '-'} 人 · ${Math.round(st.latency)} ms · ${fmtAgo(st.checkedAt)}`
-    : st.error || '等待首次探测'
+    : st.error || (m.checking ? '正在探测服务器' : '等待首次探测')
   if (subEl && subEl.textContent !== sub) subEl.textContent = sub
 
   drawSparkByMetric(spark, m.history || [], metric, m.color || colorOf(index))
@@ -694,22 +694,27 @@ function openDetail(id) {
 /* add / edit                                                          */
 /* ------------------------------------------------------------------ */
 
-function openEditor(existing, isEdit) {
-  if (!ctxRef) return
-  const s = ctxRef.settings()
+export function openMonitorEditor(ctx, existing) {
+  return openEditor(existing, false, ctx)
+}
+
+function openEditor(existing, isEdit, ctx = ctxRef) {
+  if (!ctx) return
+  const s = ctx.settings()
   const net = s.network || {}
   const mon = s.monitor || {}
-  const isBedrock = (existing?.type || net.defaultType) === 'bedrock'
 
   const nameIn = input({ value: existing?.name || '', placeholder: '留空则使用地址' })
   const hostIn = input({ value: existing?.host || '', placeholder: 'mc.example.com', mono: true })
-  const portIn = input({ type: 'number', value: String(existing?.port || (isBedrock ? net.bedrockPort : net.javaPort)), mono: true })
+  const portIn = input({ type: 'number', value: existing?.port ?? '', min: 1, max: 65535, mono: true })
   // 地址框支持直接粘贴「主机:端口」，粘贴 / 失焦 / 保存时自动拆到地址和端口两个框
   const addrPair = attachHostPortInput(hostIn, portIn)
   const typeIn = select([['auto', '自动识别'], ['java', 'Java 版'], ['bedrock', '基岩版']], existing?.type || net.defaultType || 'auto', { ariaLabel: '服务器类型' })
-  typeIn.addEventListener('change', () => {
-    portIn.value = String(typeIn.value === 'bedrock' ? net.bedrockPort : net.javaPort)
-  })
+  const updatePortHint = () => {
+    portIn.placeholder = typeIn.value === 'auto' ? '自动' : String(typeIn.value === 'bedrock' ? net.bedrockPort ?? 19132 : net.javaPort ?? 25565)
+  }
+  typeIn.addEventListener('change', updatePortHint)
+  updatePortHint()
   const intervalIn = input({
     type: 'number',
     min: MIN_INTERVAL,
@@ -761,10 +766,16 @@ function openEditor(existing, isEdit) {
       onClick: async (m) => {
         // 提交前再补一次拆分，避免没触发 blur 就提交「host:port」
         addrPair.flush()
+        const port = portIn.value === '' ? null : Number(portIn.value)
+        if (portIn.validity.badInput || (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535))) {
+          toast('端口需为 1–65535，留空则自动选择', 'err')
+          portIn.focus()
+          return
+        }
         const payload = {
           name: nameIn.value.trim(),
           host: hostIn.value.trim(),
-          port: Number(portIn.value) || undefined,
+          port,
           type: typeIn.value,
           interval: clampInterval(intervalIn.value, mon.defaultInterval),
           metric: metricIn.value,
@@ -792,7 +803,7 @@ function openEditor(existing, isEdit) {
       label: '删除',
       class: 'btn-danger',
       onClick: async (m) => {
-        const s2 = ctxRef.settings()
+        const s2 = ctx.settings()
         if (s2.general.confirmDanger !== false && !(await confirmDialog(`确定删除监测项「${existing.name}」？历史数据会一并清除。`, { danger: true }))) return
         try {
           await api.del('/api/monitors/' + existing.id)
@@ -806,35 +817,43 @@ function openEditor(existing, isEdit) {
     })
   }
 
-  openModal({ title: isEdit ? '编辑监测项' : '添加监测服务器', body: form, buttons })
+  return openModal({ title: isEdit ? '编辑监测项' : '添加监测服务器', body: form, buttons })
 }
 
 /* ------------------------------------------------------------------ */
 /* shared pieces                                                       */
 /* ------------------------------------------------------------------ */
 
+function monitorTone(m) {
+  if (m.checking) return 'loading'
+  if (!m.status) return ''
+  return m.status.ok ? 'ok' : m.status.offline ? 'bad' : 'warn'
+}
+
 function detailHeadNodes(m, settings) {
   const use12h = settings.general.timeFormat === '12h'
+  const tone = monitorTone(m)
   const nodes = [
-    dot(m.status?.ok ? 'ok' : 'bad'),
+    dot(tone),
     h('strong', {}, m.name),
     badge(m.type === 'bedrock' ? '基岩版' : m.type === 'java' ? 'Java 版' : '自动'),
-    h('span', { class: 'muted mono' }, `${m.host}:${m.port}`),
+    h('span', { class: 'muted mono' }, formatHostPort(m.host, m.port)),
     h('span', { class: 'muted' }, `每 ${m.interval} 秒`),
     h('span', { class: 'spacer' }),
-    h('span', { class: 'muted' }, m.status?.checkedAt ? '更新于 ' + fmtTime(m.status.checkedAt, use12h) : '尚未探测')
+    h('span', { class: 'muted' }, m.checking ? '探测中' : m.status?.checkedAt ? '更新于 ' + fmtTime(m.status.checkedAt, use12h) : '尚未探测')
   ]
-  if (!m.status?.ok && m.status?.error) nodes.push(badge(m.status.error, 'bad'))
+  if (!m.status?.ok && m.status?.error) nodes.push(badge(m.status.error, m.status.offline ? 'bad' : 'warn'))
   return nodes
 }
 
 function buildStatBoxes(metric, status, stats, warnAt) {
   const st = stats || {}
+  const failureTone = status ? status.offline ? 'bad' : 'warn' : ''
   const head = metric === 'players'
-    ? ['当前在线', status?.ok && status.players ? `${status.players.online ?? '-'}/${status.players.max ?? '-'}` : '—', '人', status?.ok ? 'ok' : 'bad']
+    ? ['当前在线', status?.ok && status.players ? `${status.players.online ?? '-'}/${status.players.max ?? '-'}` : '—', '人', status?.ok ? 'ok' : failureTone]
     : metric === 'loss'
       ? ['丢包率', st.loss ?? '—', '%', st.loss > 5 ? 'warn' : 'ok']
-      : ['当前延迟', status?.ok ? Math.round(status.latency ?? 0) : '—', 'ms', status?.ok ? (status.latency > warnAt ? 'warn' : 'ok') : 'bad']
+      : ['当前延迟', status?.ok ? Math.round(status.latency ?? 0) : '—', 'ms', status?.ok ? (status.latency > warnAt ? 'warn' : 'ok') : failureTone]
 
   const boxes = [
     head,

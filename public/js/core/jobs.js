@@ -3,8 +3,9 @@
 // 三个界面（启动器下载中心、工作台下载磁贴、状态栏任务数）过去各自计算
 // 百分比：社区任务没有 progress 字段，于是永远显示不确定动画；启动器
 // 任务又把 detail 里的字节与 received/total 混用。这里把「状态、进度、
-// 字节、速度、耗时」收敛成纯函数，服务端只需要保证字段本身准确。
+// 字节、速度、耗时」使用相同的任务数据，服务端只需要保证字段本身准确。
 import { fmtBytes, fmtDuration } from './dom.js'
+import { api } from './api.js'
 
 const ACTIVE = new Set(['queued', 'running', 'installing', 'cancelling'])
 const FINISHED = new Set(['done', 'failed', 'cancelled'])
@@ -247,4 +248,37 @@ export function mergeJobs(...lists) {
     const bt = num(b.startedAt) || num(b.createdAt)
     return bt - at
   })
+}
+
+const snapshots = {
+  community: { url: '/api/community/jobs', at: -Infinity },
+  launcher: { url: '/api/launcher/jobs', at: -Infinity }
+}
+const SNAPSHOT_MS = 1200
+
+function rememberSnapshot(snapshot, value, requestedAt) {
+  if (requestedAt >= snapshot.at) {
+    snapshot.at = requestedAt
+    snapshot.value = value
+    snapshot.updated = performance.now()
+  }
+  return snapshot.value
+}
+
+export function rememberLauncherJobs(items, requestedAt) {
+  return rememberSnapshot(snapshots.launcher, { items }, requestedAt).items
+}
+
+export async function readJobSnapshot(source, force = false) {
+  const snapshot = snapshots[source]
+  if (!force) {
+    if (snapshot.pending) return snapshot.pending
+    if (snapshot.value && performance.now() - snapshot.updated < SNAPSHOT_MS) return snapshot.value
+  }
+  const requestedAt = performance.now()
+  const pending = api.get(snapshot.url).then(value => rememberSnapshot(snapshot, value, requestedAt))
+  snapshot.pending = pending
+  try { return await pending } finally {
+    if (snapshot.pending === pending) snapshot.pending = null
+  }
 }

@@ -43,7 +43,7 @@ export function recordSample(url, { bytes = 0, ms = 0, failed = false, status = 
   if (failed) {
     // 429 是「请求太多，过一会儿再来」，不是线路本身不可用：短封禁即可。
     if (Number(status) === 429) {
-      entry.blockedUntil = now + RATE_LIMIT_BLOCK
+      if (!(entry.blockedUntil > now)) entry.blockedUntil = now + RATE_LIMIT_BLOCK
       entry.failedAt = 0
       stats.set(host, entry)
       return
@@ -67,16 +67,22 @@ export function recordSample(url, { bytes = 0, ms = 0, failed = false, status = 
     entry.at = now
   }
   entry.failedAt = 0
-  entry.blockedUntil = 0
+  if (entry.blockedUntil <= now) entry.blockedUntil = 0
   stats.set(host, entry)
 }
 
 /** 记录一次限流（429）：在短窗口内把它排到最后，让下载换条线路。 */
-export function markRateLimited(url, { now = Date.now() } = {}) {
+export function markRateLimited(url, { now = Date.now(), retryAfter = '' } = {}) {
   const host = hostOf(url)
   if (!host) return
   const entry = stats.get(host) || { bps: 0, at: 0, failedAt: 0, blockedUntil: 0, lastProbeAt: 0 }
-  entry.blockedUntil = now + RATE_LIMIT_BLOCK
+  const header = String(retryAfter || '').trim()
+  const delay = /^\d+$/.test(header)
+    ? Number(header) * 1000
+    : header ? Date.parse(header) - now : NaN
+  const until = now + (Number.isFinite(delay) ? Math.max(0, delay) : RATE_LIMIT_BLOCK)
+  entry.blockedUntil = Math.max(entry.blockedUntil || 0, until)
+  entry.failedAt = 0
   stats.set(host, entry)
 }
 
@@ -95,9 +101,9 @@ export function cooldownUntil(url, now = Date.now()) {
   return until > now ? until : 0
 }
 
-/** 候选线路近期出现故障或限流时，暂缓增加素材下载连接数。 */
+/** 所有候选线路都限流或故障时，暂停增加连接数。 */
 export function canGrowConcurrency(urls, now = Date.now()) {
-  return urls.every((url) => knownSpeed(url, now) !== 0)
+  return !urls.length || urls.some((url) => knownSpeed(url, now) !== 0)
 }
 
 /** 按实测吞吐排序；未知线路保持调用方给的顺序，确认失败的排到最后。 */
@@ -114,9 +120,10 @@ export function orderByStats(urls, { now = Date.now() } = {}) {
  * 探测每条候选线路（同一 host 去重），返回按速度排好的地址。
  * probe(url, { signal }) 需要返回 { bytes, ms } 或 null。
  */
-export async function rankCandidates(urls, { probe, signal, force = false, minBytes = STRONG_SAMPLE } = {}) {
+export async function rankCandidates(urls, { probe, signal, force = false, minBytes = STRONG_SAMPLE, size = 0 } = {}) {
   const list = [...new Set((Array.isArray(urls) ? urls : []).filter(Boolean))]
   if (list.length < 2 || typeof probe !== 'function') return list
+  if (!force && size > 0 && size < minBytes) return orderByStats(list)
   await Promise.all(list.map((url) => probeHost(url, probe, { signal, force, minBytes })))
   return orderByStats(list)
 }
@@ -126,13 +133,11 @@ async function probeHost(url, probe, { signal, force, minBytes }) {
   if (!host) return
   const now = Date.now()
   const entry = stats.get(host) || {}
+  if (entry.blockedUntil && entry.blockedUntil > now) return
   if (!force) {
     if (knownSpeed(url, now) !== null) return
     // 首批小文件会同时触发探测；限流避免每个文件都多一条请求。
     if (entry.lastProbeAt && now - entry.lastProbeAt < PROBE_GAP) return
-  } else if (entry.blockedUntil && entry.blockedUntil > now) {
-    // 刚被限流的线路不再强制探测，否则探测本身也会 429。
-    return
   }
   if (pending.has(host)) return pending.get(host)
   const task = (async () => {

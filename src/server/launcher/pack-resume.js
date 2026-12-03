@@ -5,7 +5,7 @@ import { pipeline } from 'node:stream/promises'
 import { isProcessAlive } from './running-processes.js'
 
 const KEEP_MS = 7 * 24 * 60 * 60 * 1000
-const KEY = /^[a-f0-9]{40}-\d+$/
+const KEY = /^(?:[a-f0-9]{40}|[a-f0-9]{64}|[a-f0-9]{128})-\d+$/
 
 // 硬退出时任务的 finally 没来得及执行。只回收带已退出进程标记的下载临时文件。
 export async function cleanDeadPackDownloads(packs) {
@@ -25,8 +25,8 @@ export async function cleanDeadPackDownloads(packs) {
 }
 
 // 完整块以内容标识 + 实际总长度隔离。只发布已写完的块；每个任务的临时文件独立。
-export async function openPackResume(root, sha1, total) {
-  const key = `${String(sha1).toLowerCase()}-${total}`
+export async function openPackResume(root, contentHash, total) {
+  const key = `${String(contentHash).toLowerCase()}-${total}`
   if (!root || !KEY.test(key)) return null
   const dir = path.join(root, key)
   let canSave = true

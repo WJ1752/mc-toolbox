@@ -3,14 +3,15 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import zlib from 'node:zlib'
+import { createHash } from 'node:crypto'
 import { parse, write, num, NbtNum, TAG } from '../src/server/nbt.js'
 import { regionBitmap, readChunkDetail, replaceInChunk, getBlockAt, setBlockAt, planBox, replaceBoxInChunk } from '../src/server/region.js'
 
 const assert = (cond, msg) => { if (!cond) { console.error('✗ ' + msg); process.exit(1) } console.log('✓ ' + msg) }
 
-const BASE = path.join(os.tmpdir(), 'mc-tb-regiontest')
+const BASE = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-tb-regiontest-'))
 const WORLD = path.join(BASE, 'world')
-fs.rmSync(BASE, { recursive: true, force: true })
+process.once('exit', () => fs.rmSync(BASE, { recursive: true, force: true }))
 fs.mkdirSync(path.join(WORLD, 'region'), { recursive: true })
 
 // 15 种方块（位宽 4），替换后扩到 16（位宽 5）—— 专门覆盖调色板扩容场景
@@ -89,9 +90,10 @@ function buildRegion(chunks) {
 }
 
 // 上面的 buildRegion 逻辑对多区块太绕，改用逐块重写文件的简单版
-function buildRegionSimple(chunks) {
+function buildRegionSimple(chunks, name = 'r.0.0.mca') {
+  const target = path.join(WORLD, 'region', name)
   const file = Buffer.alloc(2 * 4096)
-  fs.writeFileSync(path.join(WORLD, 'region', 'r.0.0.mca'), file)
+  fs.writeFileSync(target, file)
   let nextSector = 2
   for (const c of chunks) {
     const raw = write(c.nbt, { gzip: false })
@@ -102,13 +104,13 @@ function buildRegionSimple(chunks) {
     comp.copy(body, 5)
     const count = Math.ceil(body.length / 4096)
     const idx = c.cz * 32 + c.cx
-    const cur = fs.readFileSync(path.join(WORLD, 'region', 'r.0.0.mca'))
+    const cur = fs.readFileSync(target)
     const grown = Buffer.alloc((nextSector + count) * 4096)
     cur.copy(grown, 0)
     body.copy(grown, nextSector * 4096)
     grown.writeUInt32BE((nextSector << 8) | count, idx * 4)
     grown.writeUInt32BE(Math.floor(Date.now() / 1000), 4096 + idx * 4)
-    fs.writeFileSync(path.join(WORLD, 'region', 'r.0.0.mca'), grown)
+    fs.writeFileSync(target, grown)
     nextSector += count
   }
 }
@@ -188,19 +190,50 @@ assert(s2.ok, 'Y=200（section 不存在）设 air 为安全 no-op')
 
 // ---- 按坐标：长方体计划（跨区域过滤） ----
 const plan = planBox(WORLD, { x1: 0, y1: 15, z1: 0, x2: 600, y2: 20, z2: 5 })
-assert(plan.totalChunks === 32, 'planBox 跨 r.1.0（不存在）自动过滤 → 32 个区块: ' + plan.totalChunks)
+assert(plan.totalChunks === 1 && plan.items[0].cx === 0, 'planBox 只返回实际生成且在范围内的区块')
 
 // ---- 按坐标：长方体替换（部分相交 + Y 裁剪） ----
 const b1 = replaceBoxInChunk(WORLD, 'r.0.0.mca', 0, 0,
-  { x1: 0, y1: 15, z1: 0, x2: 80, y2: 20, z2: 5 }, 'minecraft:diamond_ore', 'minecraft:glowstone', { backup: false })
-assert(b1.ok && b1.replaced === 48, '盒内替换 diamond_ore→glowstone 48 个（Y 裁剪到 15 层）: ' + b1.replaced)
-assert(getBlockAt(WORLD, 1, 15, 0).name === 'minecraft:glowstone', '盒内 (1,15,0)=glowstone')
+  { x1: 0, y1: 15, z1: 0, x2: 80, y2: 20, z2: 5 }, 'minecraft:diamond_ore', 'minecraft:amethyst_block', { backup: false })
+assert(b1.ok && b1.replaced === 48, '盒内替换 diamond_ore→amethyst_block 48 个（Y 裁剪到 15 层）: ' + b1.replaced)
+assert(getBlockAt(WORLD, 1, 15, 0).name === 'minecraft:amethyst_block', '盒内 (1,15,0)=amethyst_block')
 assert(getBlockAt(WORLD, 1, 14, 0).name === 'minecraft:diamond_ore', '盒外 Y=14 不受影响')
+const changedChunk = fs.readFileSync(MCA)
+const chunkOffset = (changedChunk.readUInt32BE(0) >>> 8) * 4096
+const chunkLength = changedChunk.readUInt32BE(chunkOffset)
+const changedNbt = parse(changedChunk.subarray(chunkOffset + 5, chunkOffset + 4 + chunkLength))
+const addedCount = changedNbt.value.sections[1].block_states.palette.filter(item => item.Name === 'minecraft:amethyst_block').length
+assert(addedCount === 1, '批量替换复用调色板项')
 
 // ---- 按坐标：留空 from = 全部替换（单格 /fill） ----
 const b2 = replaceBoxInChunk(WORLD, 'r.0.0.mca', 5, 7,
   { x1: 80, y1: 15, z1: 112, x2: 80, y2: 15, z2: 112 }, '', 'minecraft:glowstone', { backup: false })
 assert(b2.ok && b2.replaced === 1, '留空 from = 全部替换（单格）')
 assert(getBlockAt(WORLD, 80, 15, 112).name === 'minecraft:glowstone', 'chunk(5,7) 顶层单格=glowstone')
+
+const legacy = { name: '', value: { DataVersion: num.int(2586), Level: {
+  Status: 'full', Sections: [{ Y: num.byte(0), Palette: [{ Name: 'minecraft:stone' }] }]
+} } }
+buildRegionSimple([
+  { cx: 0, cz: 0, nbt: legacy },
+  { cx: 0, cz: 1, nbt: makeChunkNbt(() => GRASS) }
+], 'r.1.0.mca')
+assert(readChunkDetail(WORLD, 'r.1.0.mca', 0, 0).top[0].name === 'minecraft:stone', '读取旧版 Level.Sections')
+assert(setBlockAt(WORLD, 512, 0, 0, 'minecraft:gold_block').ok, '正区域旧版区块写回')
+assert(getBlockAt(WORLD, 512, 0, 0).name === 'minecraft:gold_block', '正区域写回可读')
+assert(getBlockAt(WORLD, 512, 15, 16).name === 'minecraft:grass_block', '正区域相邻槽未改动')
+
+buildRegionSimple([
+  { cx: 30, cz: 0, nbt: makeChunkNbt(() => GRASS) },
+  { cx: 31, cz: 0, nbt: makeChunkNbt(() => GRASS) }
+], 'r.-1.0.mca')
+const westRegion = path.join(WORLD, 'region', 'r.-1.0.mca')
+const westBefore = fs.readFileSync(westRegion).readUInt32BE(31 * 4)
+// 较大的合成 NBT 数据令区块追加到新扇区，覆盖另一条写回分支。
+const largeName = 'fixture:' + Array.from({ length: 150 }, (_, i) => createHash('sha256').update(String(i)).digest('hex')).join('')
+assert(setBlockAt(WORLD, -1, 15, 0, largeName).ok, '负区域写回需要追加扇区')
+assert(fs.readFileSync(westRegion).readUInt32BE(31 * 4) !== westBefore, '负区域原槽指向新扇区')
+assert(getBlockAt(WORLD, -1, 15, 0).name === largeName, '负区域写回可读')
+assert(getBlockAt(WORLD, -17, 15, 0).name === 'minecraft:grass_block', '负区域相邻区块未改动')
 
 console.log('\n✓✓ 区块编辑器测试全部通过')

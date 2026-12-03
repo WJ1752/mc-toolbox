@@ -47,10 +47,9 @@ import {
 } from './pack-export.js'
 import { findModUpdates, resolveMissingDependencies } from './updates.js'
 import { getModUpdateBackup, undoModUpdate, withModUpdateLock } from './mod-update-transaction.js'
-import { backupWorld, listWorldBackups, restoreWorldBackup } from './world-backups.js'
+import { backupWorld, listWorldBackups, restoreWorldBackup, withIdleWorlds } from './world-backups.js'
 import { createSupportReport } from './support-report.js'
 import { getLaunchComparison, getRecentWorld } from './launch-history.js'
-import { gameDirKey } from './running-processes.js'
 import { store } from '../store.js'
 import { activeJobCount as communityJobCount } from '../community.js'
 import {
@@ -64,7 +63,7 @@ import {
   readLog,
   readSavedLog,
   listSessions,
-  isInstanceStarting,
+  instanceDirectoryBusy,
   hasRunningGame,
   refreshRunningGames,
   getRunningDetectionStatus
@@ -110,33 +109,15 @@ function instanceOf(id) {
 
 /** 游戏还在跑的时候不要动实例目录：删除/复制/修复都会和正在写的文件打架。 */
 async function assertInstanceIdle(id, action = '操作') {
-  await refreshRunningGames()
-  const busy = listSessions().find((item) => item.instanceId === id && ['starting', 'running', 'stopping'].includes(item.status))
-  if (busy || isInstanceStarting(id)) throw new Error(`实例正在运行，无法${action}；请先退出游戏`)
+  const inst = instanceOf(id)
+  const detection = await refreshRunningGames({ force: true })
+  if (detection.error) throw new Error('无法确认游戏已退出，请稍后重试')
+  if (await instanceDirectoryBusy(inst)) throw new Error(`游戏目录正在使用，无法${action}；请先退出游戏`)
 }
 
 function safeInt(value, fallback = 0) {
   const n = Number(value)
   return Number.isFinite(n) ? Math.round(n) : fallback
-}
-
-function withIdleWorlds(inst, operation) {
-  return withModUpdateLock(inst, async () => {
-    // 多个导入实例可能使用同一 saves 目录；启动入口也通过同一个目录锁。
-    const check = async () => {
-      const detection = await refreshRunningGames({ force: true })
-      if (detection.error) throw new Error('无法确认游戏已退出，请稍后重试')
-      const records = listInstances()
-      const game = gameDirKey(instancePaths(inst).gameDir)
-      const ids = records.filter(item => gameDirKey(item.paths.gameDir) === game).map(item => item.id)
-      if (ids.some(isInstanceStarting) || listSessions().some(item =>
-        ids.includes(item.instanceId) && ['starting', 'running', 'stopping'].includes(item.status))) {
-        throw new Error('游戏正在使用此存档目录，请先退出游戏')
-      }
-    }
-    await check()
-    return operation(check)
-  })
 }
 
 function filterSettings(settings) {
@@ -162,9 +143,11 @@ function filterSettings(settings) {
   }
 }
 
-async function launcherStatusPayload({ compact = false, instanceId = '' } = {}) {
+async function launcherStatusPayload({ compact = false, instanceId = '', waitForDetection = true } = {}) {
   // 进入启动器 / 每次轮询都检测系统进程，接管启动器重启前已经在运行的游戏。
-  await refreshRunningGames()
+  const detecting = refreshRunningGames()
+  if (waitForDetection) await detecting
+  else void detecting.catch(() => {})
   const runtime = {
     sessions: listSessions(),
     jobs: listJobs(),
@@ -191,7 +174,7 @@ export function registerLauncherApi(on, { readBody }) {
   registerSkinApi(on, readBody)
   /* ---------------- bootstrap / settings ---------------- */
   on('GET', '/api/launcher/bootstrap', async () => {
-    const data = await launcherStatusPayload()
+    const data = await launcherStatusPayload({ waitForDetection: false })
     return {
       ...data,
       settings: filterSettings(getSettings()),
@@ -325,10 +308,11 @@ export function registerLauncherApi(on, { readBody }) {
     instanceOf(params.id)
     return { selectedInstance: setSelectedInstance(params.id) }
   })
-  on('POST', '/api/launcher/instances/:id/repair', async (_req, params) => {
+  on('POST', '/api/launcher/instances/:id/repair', async (req, params) => {
     instanceOf(params.id)
+    const { source } = await readBody(req)
     await assertInstanceIdle(params.id, '修复')
-    return startRepair(params.id)
+    return startRepair(params.id, { source })
   })
 
   /* ---------------- launch / stop / logs ---------------- */
@@ -343,7 +327,7 @@ export function registerLauncherApi(on, { readBody }) {
   })
   on('POST', '/api/launcher/instances/:id/stop', async (req, params) => {
     const body = await readBody(req)
-    return await stopInstance(params.id, { force: body.force === true })
+    return await stopInstance(params.id, { force: body.force === true, target: body.target })
   })
   on('GET', '/api/launcher/instances/:id/preview', async (_req, params) => {
     const plan = await prepareLaunch(params.id)
@@ -352,12 +336,13 @@ export function registerLauncherApi(on, { readBody }) {
       java: { path: plan.java.path, major: plan.java.major, version: plan.java.version },
       requiredJava: plan.javaMajor,
       missing: plan.missing,
+      authlibRequired: plan.authlibRequired,
       account: plan.account?.name || '',
       versionName: plan.vars?.version_name || '',
       notes: [
         plan.missing.length ? `缺少 ${plan.missing.length} 个文件，请先修复。` : '',
         plan.clientJar ? '' : '未找到客户端 JAR',
-        plan.javaagent ? '将加载 authlib-injector。' : ''
+        plan.authlibRequired ? '实际启动时会准备并加载 authlib-injector。' : ''
       ].filter(Boolean)
     }
   })
@@ -384,8 +369,11 @@ export function registerLauncherApi(on, { readBody }) {
   })
 
   /* ---------------- content ---------------- */
-  on('GET', '/api/launcher/instances/:id/world-backups', async (_req, params) =>
-    ({ backups: await listWorldBackups(instanceOf(params.id)) }))
+  on('GET', '/api/launcher/instances/:id/world-backups', async (_req, params) => {
+    const errors = []
+    const backups = await listWorldBackups(instanceOf(params.id), { onInvalid: error => errors.push(error) })
+    return { backups, errors }
+  })
   on('POST', '/api/launcher/instances/:id/world-backups', async (req, params) => {
     const { name } = await readBody(req)
     const inst = instanceOf(params.id)
@@ -669,7 +657,8 @@ export function registerLauncherApi(on, { readBody }) {
       versionId: body.versionId,
       name: body.name || '',
       group: body.group || '',
-      mc: body.mc || ''
+      mc: body.mc || '',
+      gameDir: body.gameDir || ''
     })
   })
 

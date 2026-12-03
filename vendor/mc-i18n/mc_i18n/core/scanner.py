@@ -62,6 +62,10 @@ DEFAULT_EXCLUDE_DIRS: frozenset[str] = frozenset({
 DEFAULT_MAX_FILE_BYTES = 8 * 1024 * 1024
 
 
+class ScanCancelled(Exception):
+    """Cooperative cancellation of the current scan."""
+
+
 @dataclass
 class ScanOptions:
     """扫描参数（CLI 参数的内存形态；M2 阶段将映射到 TOML 配置）。"""
@@ -76,6 +80,11 @@ class ScanOptions:
     # "散装语言文件 + 待裁决 json + jar 容器"的总数；回调必须轻量
     # （只做状态记录），抛出的异常会被吞掉——进度上报失败不影响扫描。
     progress_cb: "Callable[[int, int], None] | None" = None
+    cancel_check: "Callable[[], bool] | None" = None
+
+    def check_cancel(self) -> None:
+        if self.cancel_check is not None and self.cancel_check():
+            raise ScanCancelled("扫描已停止")
 
 
 # --------------------------------------------------------------------------
@@ -85,6 +94,7 @@ class ScanOptions:
 def scan(pack_root: Path, options: ScanOptions | None = None) -> ScanReport:
     """扫描整合包目录，返回 ScanReport（含文件路径映射表所需的全部信息）。"""
     options = options or ScanOptions()
+    options.check_cancel()
     started = time.perf_counter()
     pack_root = Path(pack_root).resolve()
     if not pack_root.is_dir():
@@ -103,12 +113,14 @@ def scan(pack_root: Path, options: ScanOptions | None = None) -> ScanReport:
     json_skipped_candidates: list[Path] = []              # 待内容规则裁决的 json
 
     for dirpath, dirnames, filenames in os.walk(pack_root, followlinks=False):
+        options.check_cancel()
         # 就地过滤排除目录："." 开头（.git/.cache 等）+ 显式排除名单
         dirnames[:] = sorted(
             d for d in dirnames
             if not d.startswith(".") and d not in options.exclude_dirs
         )
         for filename in sorted(filenames):
+            options.check_cancel()
             fpath = Path(dirpath) / filename
             suffix = fpath.suffix.lower()
             if suffix == ".jar" and options.include_jars:
@@ -135,6 +147,7 @@ def scan(pack_root: Path, options: ScanOptions | None = None) -> ScanReport:
                 pass
 
     for fpath, fmt, detected_by in plain_lang:
+        options.check_cancel()
         rel = fpath.relative_to(pack_root)          # 统一使用相对路径（路径映射表要求）
         _register_language_file(report, options, data=_read_bytes(fpath, report),
                                 path_in_pkg=rel.as_posix(),
@@ -143,15 +156,18 @@ def scan(pack_root: Path, options: ScanOptions | None = None) -> ScanReport:
                                 detected_by=detected_by)
         _tick()
     for fpath in json_skipped_candidates:
+        options.check_cancel()
         _adjudicate_json(report, options, fpath)
         _tick()
 
     # ---- 第三遍：jar 容器内部扫描（只读） ----
     for jar_path in jar_files:
+        options.check_cancel()
         _scan_jar(report, options, jar_path)
         _tick()
 
     # ---- 收尾：排序（保证 manifest 幂等可 diff）与统计汇总 ----
+    options.check_cancel()
     report.files.sort(key=lambda r: (r.container or "", r.path_in_pkg))
     _finalize_stats(report)
     report.duration_sec = round(time.perf_counter() - started, 3)
@@ -340,6 +356,7 @@ def _scan_jar(report: ScanReport, options: ScanOptions, jar_path: Path) -> None:
     try:
         with zipfile.ZipFile(jar_path) as zf:
             for info in zf.infolist():
+                options.check_cancel()
                 if info.is_dir():
                     continue
                 # zip 内路径统一使用 '/' 分隔符

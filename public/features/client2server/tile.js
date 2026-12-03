@@ -5,6 +5,7 @@ import { openModal, confirmDialog } from '/js/core/modal.js'
 import { toast } from '/js/core/toast.js'
 import { pickDir, pickFile } from '/js/core/dirpicker.js'
 import { readPackMetadata } from '/js/core/pack-preview.js'
+import { isMinecraftVersion } from '/js/core/mc-version.js'
 import { icon } from '/js/ui/icons.js'
 import {
   btn, iconBtn, input, select, field, seg, progress,
@@ -542,10 +543,13 @@ function buildCleanPanel(inst) {
       if (r.error) throw new Error(r.error)
       const okCount = r.done?.length || 0
       const failCount = r.failed?.length || 0
+      const blocked = r.blocked || []
       openModal({
         title: '处理完成',
         body: h('div', { class: 'col', style: { gap: '8px' } },
-          h('div', {}, `成功 ${okCount} 个，失败 ${failCount} 个。`),
+          h('div', {}, `成功 ${okCount} 个，失败 ${failCount} 个${blocked.length ? `，因依赖保留 ${blocked.length} 个` : ''}。`),
+          blocked.length ? h('div', { class: 'muted mono', style: { whiteSpace: 'pre-wrap' } },
+            blocked.map(({ file, requiredBy }) => `${file} 仍被 ${requiredBy.join('、')} 依赖`).join('\n')) : null,
           r.backupDir ? h('div', { class: 'muted mono' }, '备份目录：' + r.backupDir) : null,
           failCount
             ? h('div', {
@@ -1094,7 +1098,7 @@ function buildConvertPanel(inst) {
       toast('内存请输入 1–256 的整数，初始内存不能大于最大内存', 'err')
       return
     }
-    if (!/^1\.\d+(?:\.\d+)?$/.test(runtimeMcInput.value.trim()) || !runtimeLoaderSel.value ||
+    if (!isMinecraftVersion(runtimeMcInput.value) || !runtimeLoaderSel.value ||
       (runtimeLoaderSel.value !== 'vanilla' && !runtimeLoaderVersionInput.value.trim())) {
       toast('请先补全 MC 版本、加载器及加载器版本', 'err')
       return
@@ -1157,7 +1161,8 @@ function buildConvertPanel(inst) {
       for (;;) {
         await inst.sleep(350)
         if (inst.disposed) return
-        const current = await api.get('/api/mods/convert/jobs/' + encodeURIComponent(job.id))
+        const current = await api.get('/api/mods/convert/jobs/' + encodeURIComponent(job.id), { allowErrorField: true })
+        if (current.id !== job.id) throw new Error(current.error || '转换任务不存在')
         if (inst.disposed) return
         setConvertProgress(current)
         if (current.status === 'done') {

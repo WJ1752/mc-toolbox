@@ -1,6 +1,6 @@
 import { h, clear, copyText, fmtAgo, escapeHtml, sanitizeMinecraftHtml } from '/js/core/dom.js'
 import { api } from '/js/core/api.js'
-import { attachHostPortInput } from '/js/core/address.js'
+import { attachHostPortInput, formatHostPort } from '/js/core/address.js'
 import { openModal, confirmDialog } from '/js/core/modal.js'
 import { toast } from '/js/core/toast.js'
 import { icon } from '/js/ui/icons.js'
@@ -30,6 +30,7 @@ function buildStatus(ctx, container, { expanded }) {
   let quicks = Array.isArray(s.serverstatus?.quicks) ? s.serverstatus.quicks.map((q) => ({ ...q })) : []
   let removedBuiltins = new Set(Array.isArray(s.serverstatus?.removed) ? s.serverstatus.removed : [])
   let lastResult = null
+  let lastTarget = null
   let busy = false
   let disposed = false
 
@@ -40,7 +41,7 @@ function buildStatus(ctx, container, { expanded }) {
     onKeyDown: (e) => { if (e.key === 'Enter') run() }
   })
   hostInput.setAttribute('aria-label', '服务器地址')
-  const portInput = input({ type: 'number', value: net.javaPort ?? 25565, mono: true, class: 'w-12' })
+  const portInput = input({ type: 'number', min: 1, max: 65535, mono: true, class: 'w-12' })
   portInput.style.width = '78px'
   portInput.setAttribute('aria-label', '端口')
   portInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') run() })
@@ -48,9 +49,10 @@ function buildStatus(ctx, container, { expanded }) {
   const addrPair = attachHostPortInput(hostInput, portInput)
   const typeSel = select([['auto', '自动'], ['java', 'Java 版'], ['bedrock', '基岩版']], net.defaultType || 'auto', { ariaLabel: '服务器类型' })
   typeSel.style.width = '96px'
-  typeSel.onchange = () => {
-    portInput.value = String(typeSel.value === 'bedrock' ? (net.bedrockPort ?? 19132) : (net.javaPort ?? 25565))
-  }
+  const portPlaceholder = (type) => type === 'auto' ? '自动' : String(type === 'bedrock' ? net.bedrockPort ?? 19132 : net.javaPort ?? 25565)
+  const updatePortHint = () => { portInput.placeholder = portPlaceholder(typeSel.value) }
+  typeSel.addEventListener('change', updatePortHint)
+  updatePortHint()
 
   const btnTest = btn('测试', { variant: 'primary', iconName: 'signal', onClick: () => run() })
   btnTest.style.height = '30px'
@@ -109,7 +111,7 @@ function buildStatus(ctx, container, { expanded }) {
     for (const q of all) {
       const chip = h('span', {
         class: 'ss-chip',
-        title: `${q.host}:${q.port} · ${METRIC_LABEL[q.type] || '自动'}`,
+        title: `${formatHostPort(q.host, q.port)} · ${METRIC_LABEL[q.type] || '自动'}`,
         onclick: () => useQuick(q)
       },
         h('span', {}, q.alias || q.host),
@@ -127,7 +129,7 @@ function buildStatus(ctx, container, { expanded }) {
   }
 
   async function removeQuick(q) {
-    const ok = await confirmDialog(`删除快捷项「${q.alias || q.host || q.host}」（${q.host}:${q.port}）？`, { danger: true })
+    const ok = await confirmDialog(`删除快捷项「${q.alias || q.host}」（${formatHostPort(q.host, q.port)}）？`, { danger: true })
     if (!ok) return
     if (q.builtin) {
       removedBuiltins.add(q.id)
@@ -142,20 +144,24 @@ function buildStatus(ctx, container, { expanded }) {
   }
 
   function useQuick(q) {
+    if (busy) return
     hostInput.value = q.host
-    portInput.value = String(q.port)
+    portInput.value = q.port ?? ''
     typeSel.value = q.type || 'auto'
-    if (typeSel.value === 'auto') typeSel.onchange()
+    updatePortHint()
     run()
   }
 
   function openAddQuick() {
     const alias = input({ placeholder: '别名（显示在快捷上）' })
     const host = input({ placeholder: '域名 / IP，如 mc.example.com', mono: true })
-    const port = input({ type: 'number', value: '25565', mono: true })
+    const port = input({ type: 'number', min: 1, max: 65535, mono: true })
     // 快捷项同样支持粘贴「域名:端口」
     const addrQuick = attachHostPortInput(host, port)
     const type = select([['auto', '自动'], ['java', 'Java 版'], ['bedrock', '基岩版']], 'java')
+    const updateHint = () => { port.placeholder = portPlaceholder(type.value) }
+    type.addEventListener('change', updateHint)
+    updateHint()
     const body = h('div', { class: 'col', style: { gap: '9px' } },
       field('别名', alias),
       h('div', { class: 'field-grid' }, field('域名 / IP', host), field('端口', port), field('类型', type))
@@ -174,8 +180,10 @@ function buildStatus(ctx, container, { expanded }) {
             const hv = host.value.trim()
             if (!hv) { toast('请填写域名 / IP', 'err'); host.focus(); return }
             const a = alias.value.trim() || hv
-            const pv = Number(port.value) || 25565
-            if (!Number.isInteger(pv) || pv < 1 || pv > 65535) { toast('端口需为 1–65535', 'err'); port.focus(); return }
+            const pv = port.value === '' ? null : Number(port.value)
+            if (port.validity.badInput || (pv !== null && (!Number.isInteger(pv) || pv < 1 || pv > 65535))) {
+              toast('端口需为 1–65535，留空则自动选择', 'err'); port.focus(); return
+            }
             quicks = quicks.filter((x) => !(x.alias === a && x.host === hv))
             quicks.push({ alias: a, host: hv, port: pv, type: type.value })
             persistQuicks()
@@ -212,7 +220,18 @@ function buildStatus(ctx, container, { expanded }) {
       return
     }
     if (busy) return
+    const port = portInput.value === '' ? null : Number(portInput.value)
+    if (portInput.validity.badInput || (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535))) {
+      toast('端口需为 1–65535，留空则自动选择', 'err')
+      portInput.focus()
+      return
+    }
+    const target = { host, port, type: typeSel.value }
     busy = true
+    lastResult = null
+    lastTarget = null
+    btnRaw.disabled = true
+    btnJoin.disabled = true
     btnTest.disabled = true
     btnTest.classList.add('loading')
     btnTest.textContent = '测试中'
@@ -220,8 +239,10 @@ function buildStatus(ctx, container, { expanded }) {
     clear(result)
     result.appendChild(h('div', { class: 'row', style: { gap: '8px', color: 'var(--mute)', padding: '10px 0' } }, spinner(13), '正在探测…'))
     try {
-      const r = await api.post('/api/ping', { host, port: Number(portInput.value) || undefined, type: typeSel.value })
+      const r = await api.post('/api/ping', target, { allowErrorField: true })
+      if (!r?.host || typeof r.ok !== 'boolean') throw new Error(r?.error || '探测结果无效')
       lastResult = r
+      lastTarget = target
       renderResult(r)
     } catch (e) {
       lastResult = null
@@ -233,8 +254,8 @@ function buildStatus(ctx, container, { expanded }) {
       btnTest.disabled = false
       btnTest.classList.remove('loading')
       btnTest.textContent = '测试'
-      btnRaw.disabled = false
-      btnJoin.disabled = false
+      btnRaw.disabled = !lastResult
+      btnJoin.disabled = !lastResult
       try { await api.put('/api/settings', { network: { lastHost: host } }) } catch {}
     }
   }
@@ -270,7 +291,11 @@ function buildStatus(ctx, container, { expanded }) {
     )
 
     if (!ok) {
-      main.appendChild(h('div', { class: 'result-bad', style: { fontSize: '11.5px', marginTop: '2px' } }, r.error || '未知错误'))
+      const failures = r.attempts || [r]
+      for (const attempt of failures) {
+        main.appendChild(h('div', { class: 'result-bad', style: { fontSize: '11.5px', marginTop: '2px' } },
+          `${METRIC_LABEL[attempt.edition]} ${formatHostPort(attempt.resolvedHost, attempt.resolvedPort)} · ${attempt.error || '未知错误'}`))
+      }
       main.appendChild(h('div', { class: 'ss-facts' },
         h('div', { class: 'ss-fact' }, h('label', {}, '目标'), h('b', { class: 'mono' }, `${r.host}:${r.port}`)),
         h('div', { class: 'ss-fact' }, h('label', {}, '解析'), h('b', { class: 'mono' }, `${r.resolvedHost}:${r.resolvedPort}${r.viaSrv ? ' (SRV)' : ''}`)),
@@ -331,17 +356,22 @@ function buildStatus(ctx, container, { expanded }) {
     })
   }
 
-  function addToMonitor() {
-    if (!lastResult) {
+  async function addToMonitor() {
+    if (!lastResult || !lastTarget) {
       toast('请先测试一次', 'err')
       return
     }
-    ctx.bus.emit('monitor:request-add', {
+    const monitor = {
       host: lastResult.host,
-      port: lastResult.port,
-      type: lastResult.edition === 'bedrock' ? 'bedrock' : 'java',
+      port: lastTarget.port,
+      type: lastResult.ok ? lastResult.edition : lastTarget.type,
       name: lastResult.data?.motd ? String(lastResult.data.motd).slice(0, 18) : lastResult.host
-    })
-    toast('已请求加入延迟监测', 'ok')
+    }
+    try {
+      const { openMonitorEditor } = await import('/features/latency-monitor/tile.js')
+      openMonitorEditor(ctx, monitor)
+    } catch (e) {
+      toast('打开监测设置失败：' + e.message, 'err')
+    }
   }
 }

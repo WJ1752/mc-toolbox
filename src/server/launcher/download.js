@@ -12,7 +12,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { httpFetch } from '../http.js'
 import { openPackResume } from './pack-resume.js'
-import { hostOf, knownSpeed, markRateLimited, pickFastestSource as pickFastestSourceRaw, rankCandidates, recordSample } from './source-select.js'
+import { cooldownUntil, hostOf, knownSpeed, markRateLimited, pickFastestSource as pickFastestSourceRaw, rankCandidates, recordSample } from './source-select.js'
 
 const STALL_MS = 30000
 // 小于这个大小的文件分段反而更慢（建立连接的成本高于并行收益）。
@@ -29,59 +29,108 @@ const PROBE_BYTES = 256 * 1024
 const PROBE_TIMEOUT = 6000
 const RANGE_PROBE_TIMEOUT = 15000
 
-// 全局分段连接闸门：多个文件同时自适应加速时，不至于一次打开几百条连接。
-// 素材池的小文件不走这条闸门（它们是单连接），只有大文件的 Range 分段计入。
-const MAX_GLOBAL_RANGE_REQUESTS = 96
-let activeRangeRequests = 0
-const rangeWaiters = []
+// 单流、分段和探测共享连接数。冷却中的源让出队列位置，其他源仍可继续。
+const MAX_ACTIVE_REQUESTS = 96
+let activeRequests = 0
+let wakeRequests
+const requestWaiters = []
 
-function releaseRangeSlot() {
-  activeRangeRequests = Math.max(0, activeRangeRequests - 1)
-  const next = rangeWaiters.shift()
-  if (!next) return
-  next.signal?.removeEventListener?.('abort', next.onAbort)
-  activeRangeRequests++
-  next.resolve(releaseRangeSlot)
+function dispatchRequests() {
+  clearTimeout(wakeRequests)
+  wakeRequests = null
+  const now = Date.now()
+  let nextWake = Infinity
+  for (let index = 0; activeRequests < MAX_ACTIVE_REQUESTS && index < requestWaiters.length;) {
+    const next = requestWaiters[index]
+    const until = cooldownUntil(next.url, now)
+    if (until) {
+      nextWake = Math.min(nextWake, until)
+      index++
+      continue
+    }
+    requestWaiters.splice(index, 1)
+    next.signal?.removeEventListener('abort', next.onAbort)
+    activeRequests++
+    next.resolve(() => {
+      activeRequests--
+      dispatchRequests()
+    })
+  }
+  if (activeRequests < MAX_ACTIVE_REQUESTS && Number.isFinite(nextWake)) {
+    wakeRequests = setTimeout(dispatchRequests, Math.min(2 ** 31 - 1, Math.max(1, nextWake - Date.now())))
+  }
 }
 
-function acquireRangeSlot(signal) {
+function acquireRequestSlot(url, signal) {
   if (signal?.aborted) return Promise.reject(signal.reason || new Error('已取消'))
-  if (activeRangeRequests < MAX_GLOBAL_RANGE_REQUESTS) {
-    activeRangeRequests++
-    return Promise.resolve(releaseRangeSlot)
-  }
   return new Promise((resolve, reject) => {
-    const waiter = { resolve, reject, signal, onAbort: null }
+    const waiter = { url, resolve, signal, onAbort: null }
     waiter.onAbort = () => {
-      const index = rangeWaiters.indexOf(waiter)
-      if (index >= 0) rangeWaiters.splice(index, 1)
+      const index = requestWaiters.indexOf(waiter)
+      if (index >= 0) requestWaiters.splice(index, 1)
       reject(signal.reason || new Error('已取消'))
+      dispatchRequests()
     }
-    signal?.addEventListener?.('abort', waiter.onAbort, { once: true })
-    rangeWaiters.push(waiter)
+    signal?.addEventListener('abort', waiter.onAbort, { once: true })
+    requestWaiters.push(waiter)
+    dispatchRequests()
   })
 }
 
+async function fetchDownload(url, options) {
+  const response = await httpFetch(url, options)
+  if (response.status === 429) {
+    const retryAfter = response.headers.get('retry-after')
+    markRateLimited(url, { retryAfter })
+    if (response.url) markRateLimited(response.url, { retryAfter })
+    dispatchRequests()
+  }
+  return response
+}
+
+function createDigests(algorithms) {
+  return algorithms.map((algorithm) => [algorithm, crypto.createHash(algorithm)])
+}
+
+function digestRequirements({ sha1, hashes }) {
+  const expected = { ...hashes }
+  if (sha1) expected.sha1 = sha1
+  return Object.entries(expected).filter(([algorithm, value]) => (
+    ['sha1', 'sha256', 'sha512'].includes(algorithm) && typeof value === 'string' && value
+  ))
+}
+
+function finishDigests(hashes) {
+  return Object.fromEntries(hashes.map(([algorithm, hash]) => [algorithm, hash.digest('hex')]))
+}
+
+async function fileDigests(file, algorithms, signal) {
+  const hashes = createDigests(algorithms)
+  for await (const chunk of fs.createReadStream(file, { signal })) {
+    for (const [, hash] of hashes) hash.update(chunk)
+  }
+  return finishDigests(hashes)
+}
+
 export async function sha1File(file) {
-  const hash = crypto.createHash('sha1')
-  for await (const chunk of fs.createReadStream(file)) hash.update(chunk)
-  return hash.digest('hex')
+  return (await fileDigests(file, ['sha1'])).sha1
 }
 
 export async function fileExists(file) {
   try { return (await fsp.stat(file)).isFile() } catch { return false }
 }
 
-async function reuseExisting(target, { sha1 = '', size = 0, verify = true, onProgress } = {}) {
+async function reuseExisting(target, { sha1, hashes, size = 0, verify = true, onProgress, signal } = {}) {
   let stat
   try { stat = await fsp.stat(target) } catch { return null }
   if (!stat.isFile()) return null
-  if (size > 0 && stat.size !== size && !(sha1 && verify)) return null
-  if (sha1 && verify) {
-    const digest = await sha1File(target)
-    if (digest.toLowerCase() !== String(sha1).toLowerCase()) return null
+  const expected = digestRequirements({ sha1, hashes })
+  if (size > 0 && stat.size !== size && !(expected.length && verify)) return null
+  if (expected.length && verify) {
+    const digests = await fileDigests(target, expected.map(([algorithm]) => algorithm), signal)
+    if (expected.some(([algorithm, value]) => digests[algorithm] !== String(value).toLowerCase())) return null
   }
-  onProgress?.({ received: stat.size, total: stat.size, cached: true })
+  onProgress?.({ received: stat.size, total: stat.size, cached: true, restored: stat.size })
   return { cached: true, size: stat.size }
 }
 
@@ -92,6 +141,19 @@ function sleep(ms, signal) {
     const onAbort = () => { clearTimeout(timer); reject(signal.reason || new Error('已取消')) }
     signal?.addEventListener?.('abort', onAbort, { once: true })
   })
+}
+
+function stallGuard(signal) {
+  const controller = new AbortController()
+  let lastAt = Date.now()
+  const timer = setInterval(() => {
+    if (Date.now() - lastAt > STALL_MS) controller.abort(new Error('下载超时：30 秒没有收到数据'))
+  }, 1000)
+  return {
+    signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
+    touch() { lastAt = Date.now() },
+    close() { clearInterval(timer) }
+  }
 }
 
 /** 分段下载时服务器忽略了 Range（返回 200）——退化成单连接重下。 */
@@ -111,6 +173,7 @@ class RateLimited extends Error {
  * 探测本身就是一次真实请求，所以对不支持 Range 的服务器也不会误判。
  */
 export async function probeUrl(url, { signal, bytes = PROBE_BYTES, timeout = PROBE_TIMEOUT } = {}) {
+  const release = await acquireRequestSlot(url, signal)
   const limit = Math.max(1, Number(bytes) || PROBE_BYTES)
   const started = Date.now()
   const controller = new AbortController()
@@ -119,7 +182,7 @@ export async function probeUrl(url, { signal, bytes = PROBE_BYTES, timeout = PRO
   let reader = null
   let received = 0
   try {
-    const response = await httpFetch(url, {
+    const response = await fetchDownload(url, {
       headers: { Range: `bytes=0-${limit - 1}` },
       signal: combined,
       redirect: 'follow'
@@ -142,17 +205,19 @@ export async function probeUrl(url, { signal, bytes = PROBE_BYTES, timeout = PRO
   } finally {
     clearTimeout(timer)
     try { await reader?.cancel?.() } catch {}
+    release()
   }
 }
 
 /** `Range: bytes=0-0` 探测：总长度 + 是否支持分段。只用于确实需要分段的大文件。 */
 async function probeRange(url, { signal, headers = {}, timeout = RANGE_PROBE_TIMEOUT } = {}) {
+  const release = await acquireRequestSlot(url, signal)
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeout)
   const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
   try {
-    const response = await httpFetch(url, {
-      headers: { ...headers, Range: 'bytes=0-0' },
+    const response = await fetchDownload(url, {
+      headers: { ...headers, 'Accept-Encoding': 'identity', Range: 'bytes=0-0' },
       signal: combined,
       redirect: 'follow'
     })
@@ -161,26 +226,25 @@ async function probeRange(url, { signal, headers = {}, timeout = RANGE_PROBE_TIM
     const ranges = response.status === 206 && Boolean(match)
     const ok = response.ok || response.status === 206
     await response.body?.cancel?.().catch(() => {})
+    if (response.status === 429) throw new RateLimited()
     return { ok, ranges, total: Number.isFinite(total) ? total : 0 }
   } catch (error) {
-    if (signal?.aborted) throw signal.reason || error
+    if (signal?.aborted || error.rateLimited) throw signal?.reason || error
     return { ok: false, ranges: false, total: 0 }
   } finally {
     clearTimeout(timer)
+    release()
   }
 }
 
 /** 单连接下载：写到临时文件的当前位置，边下边报进度。 */
-async function downloadSingle({ url, partial, signal, headers = {}, size = 0, sha1, onProgress, maxBytes, onResponse }) {
-  const controller = new AbortController()
-  const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
-  let lastAt = Date.now()
-  const watchdog = setInterval(() => {
-    if (Date.now() - lastAt > STALL_MS) controller.abort(new Error('下载超时：30 秒没有收到数据'))
-  }, 1000)
+async function downloadSingle({ url, partial, signal, headers = {}, size = 0, algorithms, onProgress, maxBytes, onResponse }) {
+  const release = await acquireRequestSlot(url, signal)
+  const watchdog = stallGuard(signal)
+  const combined = watchdog.signal
   let handle = null
   try {
-    const response = await httpFetch(url, { signal: combined, headers, redirect: 'follow' })
+    const response = await fetchDownload(url, { signal: combined, headers, redirect: 'follow' })
     if (!response.ok) {
       const error = response.status === 429 ? new RateLimited() : new Error(`HTTP ${response.status}`)
       error.status = response.status
@@ -191,26 +255,26 @@ async function downloadSingle({ url, partial, signal, headers = {}, size = 0, sh
     const declared = Number(size || response.headers.get('content-length')) || 0
     if (declared > maxBytes) throw new Error('文件超过允许的大小')
     handle = await fsp.open(partial, 'w')
-    const hash = sha1 ? crypto.createHash('sha1') : null
+    const hashes = createDigests(algorithms)
     let received = 0
     if (response.body) {
       for await (const chunk of response.body) {
         if (combined.aborted) throw combined.reason || new Error('已取消')
-        lastAt = Date.now()
+        watchdog.touch()
         received += chunk.length
         if (received > maxBytes) throw new Error('文件超过允许的大小')
         await handle.writeFile(chunk)
-        hash?.update(chunk)
-        onProgress?.({ received, total: declared || Number(size) || 0 })
+        for (const [, hash] of hashes) hash.update(chunk)
+        onProgress?.({ received, total: declared || Number(size) || 0, restored: 0 })
       }
     }
-    return { received, total: declared || Number(size) || received, digest: hash?.digest('hex') }
+    return { received, total: declared || Number(size) || received, digests: finishDigests(hashes) }
   } catch (error) {
-    if (error?.status) recordSample(url, { failed: true, status: error.status })
-    else if (!signal?.aborted) recordSample(url, { failed: true })
+    if (!error.rateLimited && !signal?.aborted) recordSample(url, { failed: true, status: error?.status || 0 })
     throw error
   } finally {
-    clearInterval(watchdog)
+    watchdog.close()
+    release()
     if (handle) await handle.close().catch(() => {})
   }
 }
@@ -231,9 +295,9 @@ async function writeAll(handle, buffer, position) {
  *
  * 很多 CDN 按“单连接”限速，固定 4 条连接仍然只有 200 KB/s。这里在下载
  * 过程中按 2.5 秒采样：总吞吐低于 1.5 MB/s 就逐步加连接，最多 32 条；
- * 同时用全局闸门把整个进程的 Range 请求限制在 64 条以内。
+ * 单流、分段和下载探测共用进程内连接预算。
  */
-async function downloadRanged({ url, partial, total, threads, signal, headers = {}, onProgress, maxBytes, onResponse, resume }) {
+async function downloadRanged({ url, partial, total, threads, signal, headers = {}, onProgress, maxBytes, onResponse, resume, probeFirst = false }) {
   const initial = Math.max(1, Math.min(MAX_THREADS, Number(threads) || 1))
   const cap = initial <= 1
     ? 1
@@ -247,17 +311,13 @@ async function downloadRanged({ url, partial, total, threads, signal, headers = 
   const combined = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal
   let received = 0
   let restored = 0
-  let lastAt = Date.now()
   let nextIndex = 0
   let active = 0
-  let workersWanted = initial
+  let workersWanted = probeFirst ? 1 : initial
   let failure = null
   let settled = false
   let finishDownload = null
   const finished = new Promise((resolve) => { finishDownload = resolve })
-  const watchdog = setInterval(() => {
-    if (Date.now() - lastAt > STALL_MS) abort.abort(new Error('下载超时：30 秒没有收到数据'))
-  }, 1000)
 
   const finishIfIdle = () => {
     if (!settled && active === 0 && (failure || nextIndex >= chunkCount)) {
@@ -267,23 +327,23 @@ async function downloadRanged({ url, partial, total, threads, signal, headers = 
   }
 
   const runChunk = async ({ start, end }) => {
-    const expected = end - start + 1
+    let expected = end - start + 1
     if (resume && await resume.restore(partial, start, end, combined)) {
       restored += expected
       received += expected
-      lastAt = Date.now()
       onProgress?.({ received, total, restored })
       return
     }
-    let release = null
+    const release = await acquireRequestSlot(url, combined)
+    const watchdog = stallGuard(combined)
     try {
-      release = await acquireRangeSlot(combined)
-      const response = await httpFetch(url, {
-        headers: { ...headers, Range: `bytes=${start}-${end}` },
-        signal: combined,
+      const response = await fetchDownload(url, {
+        headers: { ...headers, 'Accept-Encoding': 'identity', Range: `bytes=${start}-${end}` },
+        signal: watchdog.signal,
         redirect: 'follow'
       })
-      if (response.status === 200) {
+      const whole = response.status === 200 && probeFirst && start === 0
+      if (response.status === 200 && !whole) {
         await response.body?.cancel?.().catch(() => {})
         throw new RangeUnsupported('服务器不支持分段下载')
       }
@@ -293,10 +353,24 @@ async function downloadRanged({ url, partial, total, threads, signal, headers = 
         await response.body?.cancel?.().catch(() => {})
         throw error
       }
-      const range = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(response.headers.get('content-range') || '')
-      if (response.status !== 206 || !range || Number(range[1]) !== start || Number(range[2]) !== end || Number(range[3]) !== total) {
-        await response.body?.cancel?.().catch(() => {})
-        throw new RangeUnsupported('服务器返回的范围与请求不一致')
+      if (whole) {
+        nextIndex = chunkCount
+        expected = Number(response.headers.get('content-length')) || 0
+        total = expected
+        if (expected > maxBytes) {
+          await response.body?.cancel?.().catch(() => {})
+          throw new Error('文件超过允许的大小')
+        }
+      } else {
+        const range = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(response.headers.get('content-range') || '')
+        if (response.status !== 206 || !range || Number(range[1]) !== start || Number(range[2]) !== end || Number(range[3]) !== total) {
+          await response.body?.cancel?.().catch(() => {})
+          throw new RangeUnsupported('服务器返回的范围与请求不一致')
+        }
+        if (probeFirst && start === 0) {
+          workersWanted = initial
+          launch()
+        }
       }
       onResponse?.(response.url)
       onResponse = null
@@ -306,17 +380,20 @@ async function downloadRanged({ url, partial, total, threads, signal, headers = 
       for (;;) {
         const { done, value } = await reader.read()
         if (done) break
-        if (pos + value.length > end + 1) throw new Error('分段返回的数据超过请求范围')
+        if (expected && pos - start + value.length > expected) throw new Error('响应数据超过请求范围')
+        watchdog.signal.throwIfAborted()
         await writeAll(handle, value, pos)
         pos += value.length
         received += value.length
-        lastAt = Date.now()
+        watchdog.touch()
         if (received > maxBytes) throw new Error('文件超过允许的大小')
         onProgress?.({ received, total, restored })
       }
-      if (pos !== end + 1) throw new Error(`分段下载不完整（${pos - start} / ${expected} 字节）`)
+      if (expected && pos - start !== expected) throw new Error(`下载不完整（${pos - start} / ${expected} 字节）`)
+      if (whole && !total) total = received
     } finally {
-      release?.()
+      watchdog.close()
+      release()
     }
     if (resume) await resume.save(partial, start, end, combined)
   }
@@ -329,7 +406,6 @@ async function downloadRanged({ url, partial, total, threads, signal, headers = 
       active++
       runChunk({ start, end }).then(() => {
         active--
-        lastAt = Date.now()
         launch()
         finishIfIdle()
       }, (error) => {
@@ -347,7 +423,7 @@ async function downloadRanged({ url, partial, total, threads, signal, headers = 
   let sampleBytes = 0
   let sampleAt = Date.now()
   const grow = setInterval(() => {
-    if (failure || nextIndex >= chunkCount) return
+    if (failure || nextIndex >= chunkCount || (probeFirst && workersWanted === 1)) return
     const nowAt = Date.now()
     const elapsed = Math.max(0.5, (nowAt - sampleAt) / 1000)
     const networkBytes = received - restored
@@ -356,7 +432,6 @@ async function downloadRanged({ url, partial, total, threads, signal, headers = 
     sampleAt = nowAt
     if (speed >= ADAPTIVE_TARGET_BPS || workersWanted >= cap) return
     workersWanted = Math.min(cap, workersWanted + Math.max(2, Math.ceil(workersWanted / 2)))
-    lastAt = nowAt
     launch()
   }, ADAPTIVE_GROW_MS)
   grow.unref?.()
@@ -369,11 +444,11 @@ async function downloadRanged({ url, partial, total, threads, signal, headers = 
     return { received, total, restored }
   } catch (error) {
     abort.abort(error)
-    if (error?.status) recordSample(url, { failed: true, status: error.status })
-    else if (!(error instanceof RangeUnsupported) && !signal?.aborted) recordSample(url, { failed: true })
+    if (!error.rateLimited && !(error instanceof RangeUnsupported) && !signal?.aborted) {
+      recordSample(url, { failed: true, status: error?.status || 0 })
+    }
     throw error
   } finally {
-    clearInterval(watchdog)
     clearInterval(grow)
     await handle.close().catch(() => {})
   }
@@ -394,6 +469,7 @@ export async function fetchToFile(url, target, options = {}) {
 
 async function downloadToFile(url, target, {
   sha1 = '',
+  hashes,
   size = 0,
   expectedSize = 0,
   signal,
@@ -403,7 +479,8 @@ async function downloadToFile(url, target, {
   onSource,
   resumeDir,
   headers = {},
-  threads = 1
+  threads = 1,
+  retryRateLimit = true
 } = {}) {
   await fsp.mkdir(path.dirname(target), { recursive: true })
   const host = onSource ? hostOf(url) : ''
@@ -415,6 +492,11 @@ async function downloadToFile(url, target, {
   })
   const wantThreads = Math.max(1, Math.min(MAX_THREADS, Number(threads) || 1))
   const hint = Math.max(0, Number(expectedSize) || 0)
+  const expected = digestRequirements({ sha1, hashes })
+  const algorithms = expected.map(([algorithm]) => algorithm)
+  // 优先保留旧版本已写好的 SHA-1 检查点，只有强哈希时也能断点恢复。
+  const resumeHash = expected.find(([algorithm, value]) => algorithm === 'sha1' && /^[a-f0-9]{40}$/i.test(value))?.[1]
+    || expected.find(([algorithm, value]) => algorithm === 'sha512' && /^[a-f0-9]{128}$/i.test(value))?.[1]
   let lastError = null
   let resume = null
   for (let attempt = 0; attempt <= Math.max(0, Number(retries) || 0); attempt++) {
@@ -424,13 +506,23 @@ async function downloadToFile(url, target, {
       let outcome = null
       // 只有「已知是大文件」或「大小未知」时才值得多花一次 Range 探测：
       // 素材索引里成百上千的小文件直接单连接，省下探测请求。
-      const resumable = allowResume && resumeDir && /^[a-f0-9]{40}$/i.test(sha1)
-      if ((modeThreads > 1 || resumable) && (known === 0 || known >= SEGMENT_MIN_BYTES)) {
+      const resumable = allowResume && resumeDir && resumeHash
+      if (modeThreads > 1 && !resumable && Number(size) >= SEGMENT_MIN_BYTES && size <= maxBytes) {
+        try {
+          outcome = await downloadRanged({
+            url, partial, total: Number(size), threads: modeThreads, signal, headers,
+            onProgress, maxBytes, onResponse, probeFirst: true
+          })
+        } catch (error) {
+          if (!(error instanceof RangeUnsupported)) throw error
+          await fsp.rm(partial, { force: true }).catch(() => {})
+        }
+      } else if ((modeThreads > 1 || resumable) && (known === 0 || known >= SEGMENT_MIN_BYTES)) {
         const head = await probeRange(url, { signal, headers })
         if (head.ranges && head.total >= SEGMENT_MIN_BYTES) {
           if (head.total > maxBytes) throw new Error('文件超过允许的大小')
           try {
-            if (resumable) resume = await openPackResume(resumeDir, sha1, head.total)
+            if (resumable) resume = await openPackResume(resumeDir, resumeHash, head.total)
             outcome = await downloadRanged({
               url, partial, total: head.total, threads: modeThreads, signal, headers, onProgress, maxBytes, onResponse, resume
             })
@@ -445,7 +537,7 @@ async function downloadToFile(url, target, {
       }
       if (!outcome) {
         outcome = await downloadSingle({
-          url, partial, signal, headers, size: known, sha1, onProgress, maxBytes, onResponse
+          url, partial, signal, headers, size: known, algorithms, onProgress, maxBytes, onResponse
         })
       }
       return outcome
@@ -458,26 +550,24 @@ async function downloadToFile(url, target, {
       try {
         outcome = await downloadOnce(wantThreads)
       } catch (error) {
-        // 429 通常是「并发太高」：先按单连接再试一次，而不是立刻换源。
-        // 单连接仍然 429 时把这条线路短暂排到最后，交给另一个下载源。
-        if (error?.rateLimited && (wantThreads > 1 || resume) && !signal?.aborted) {
-          markRateLimited(url)
+        // 有可用备用线路时直接回退；否则在同源冷却结束后降为单连接。
+        if (error?.rateLimited && retryRateLimit && !signal?.aborted) {
           onSource?.({ host: hostOf(url), limited: true })
           await fsp.rm(partial, { force: true }).catch(() => {})
-          await sleep(600, signal)
           outcome = await downloadOnce(1, false)
         } else {
           throw error
         }
       }
       signal?.throwIfAborted()
-      // 有 SHA-1 时以哈希为准：清单里的 size 可能来自另一次上传，差几个字节
+      // 有哈希时以哈希为准：清单里的 size 可能来自另一次上传，差几个字节
       // 并不代表内容不对。分段下载必须从磁盘再算一次，顺序与分块无关。
-      if (sha1) {
-        const digest = outcome.digest ?? await sha1File(partial)
-        if (digest.toLowerCase() !== String(sha1).toLowerCase()) {
+      if (expected.length) {
+        const digests = outcome.digests ?? await fileDigests(partial, algorithms, signal)
+        const mismatch = expected.find(([algorithm, value]) => digests[algorithm] !== String(value).toLowerCase())
+        if (mismatch) {
           await resume?.clear()
-          throw new Error('SHA-1 校验失败')
+          throw new Error(mismatch[0].replace(/^sha(\d+)$/, 'SHA-$1') + ' 校验失败')
         }
       } else if (size > 0 && outcome.received !== size) {
         throw new Error(`长度校验失败（${outcome.received} / ${size} 字节）`)
@@ -524,22 +614,32 @@ export async function downloadFromMirrors(urls, target, options = {}) {
   let ordered = list
   if (list.length > 1 && options.rankBySpeed !== false) {
     try {
-      ordered = await rankCandidates(list, { probe: probeUrl, signal: options.signal })
+      ordered = await rankCandidates(list, { probe: probeUrl, signal: options.signal, size: options.size || options.expectedSize })
     } catch (error) {
       if (options.signal?.aborted) throw error
       ordered = list
     }
   }
   let lastError = null
-  for (let i = 0; i < ordered.length; i++) {
-    if (i && options.onSource) {
-      options.onSource(mirrorFallback(ordered[i - 1], ordered[i], lastError))
-    }
+  let previous = ''
+  const remaining = [...ordered]
+  while (remaining.length) {
+    const available = remaining.findIndex((url) => !cooldownUntil(url))
+    const index = available >= 0 ? available : remaining.reduce((best, url, candidate) => (
+      cooldownUntil(url) < cooldownUntil(remaining[best]) ? candidate : best
+    ), 0)
+    const [url] = remaining.splice(index, 1)
+    if (previous) options.onSource?.(mirrorFallback(previous, url, lastError))
     try {
-      return await downloadToFile(ordered[i], target, { ...options, retries: i === 0 ? (options.retries ?? 2) : 1 })
+      return await downloadToFile(url, target, {
+        ...options,
+        retries: previous ? 1 : (options.retries ?? 2),
+        retryRateLimit: !remaining.some((candidate) => hostOf(candidate) !== hostOf(url) && !cooldownUntil(candidate))
+      })
     } catch (e) {
       if (options.signal?.aborted) throw e
       lastError = e
+      previous = url
     }
   }
   const name = path.basename(target)
@@ -617,7 +717,6 @@ export async function runPoolAdaptive(items, worker, {
   const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
   const cap = Math.max(1, Math.round(Number(max) || 32))
   let wanted = Math.max(1, Math.min(cap, Math.round(Number(start) || 8)))
-  const floor = wanted
   let index = 0
   let live = 0
   let finishPool = null
@@ -644,7 +743,7 @@ export async function runPoolAdaptive(items, worker, {
     if (combined.aborted || index >= list.length) return
     const nowAt = Date.now()
     const elapsed = Math.max(0.5, (nowAt - sampleAt) / 1000)
-    const bytes = Number(counter?.received)
+    const bytes = Number(counter?.network ?? counter?.received)
     const known = Number.isFinite(bytes)
     const speed = known ? Math.max(0, (bytes - sampleBytes) / elapsed) : 0
     sampleBytes = known ? bytes : 0
@@ -652,7 +751,7 @@ export async function runPoolAdaptive(items, worker, {
     // 限流（比如 BMCLAPI 的短暂 429）期间不加连接，并小幅回退；
     // 上面的下载逻辑自己会按已知速度换线路。
     if (typeof canGrow === 'function' && !canGrow()) {
-      wanted = Math.max(floor, Math.floor(wanted * 0.8))
+      wanted = Math.max(1, Math.floor(wanted * 0.8))
       return
     }
     if (!known || speed >= targetBps || wanted >= cap) return

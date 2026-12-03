@@ -188,7 +188,7 @@ export async function readPlayer(worldPath, playerKey) {
   const abilities = p.abilities && typeof p.abilities === 'object' ? p.abilities : {}
   return {
     fields: plain(pickFields(p, PLAYER_FIELDS)),
-    maxHealth: attrMax ? numOf(attrMax.Base) : null,
+    maxHealth: attrMax ? numOf(attrMax.entry[attrMax.baseKey]) : null,
     abilitiesMayfly: !!(abilities.mayfly && abilities.mayfly.value),
     gameTypeLabel: GAME_TYPES[numOf(p.playerGameType)] || '?',
     healthLabel: numOf(p.Health).toFixed(1),
@@ -289,8 +289,14 @@ function convertValue(old, kind, value) {
 }
 
 function findMaxHealthAttr(playerNode) {
-  if (!Array.isArray(playerNode.Attributes)) return null
-  return playerNode.Attributes.find((a) => a && typeof a.Name === 'string' && a.Name.includes('max_health')) || null
+  const legacy = Array.isArray(playerNode.Attributes)
+    ? playerNode.Attributes.find(a => /(?:^|[.:])max_health$/.test(a?.Name))
+    : null
+  if (legacy) return { entry: legacy, baseKey: 'Base' }
+  const current = Array.isArray(playerNode.attributes)
+    ? playerNode.attributes.find(a => /(?:^|[.:])max_health$/.test(a?.id))
+    : null
+  return current ? { entry: current, baseKey: 'base' } : null
 }
 
 export async function writeLevel(worldPath, edits) {
@@ -330,8 +336,8 @@ export async function writePlayer(worldPath, playerKey, edits) {
     if (!def) continue
     if (def.special === 'maxHealth') {
       const attr = findMaxHealthAttr(node)
-      if (!attr) throw new Error('未找到最大生命值属性（generic.max_health）')
-      attr.Base = new NbtNum(TAG.DOUBLE, Number(value) || 20)
+      if (!attr) continue
+      attr.entry[attr.baseKey] = convertValue(attr.entry[attr.baseKey], 'double', Number(value) || 20)
     } else {
       applyField(node, def, value)
     }

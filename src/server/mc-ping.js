@@ -1,6 +1,7 @@
 import net from 'node:net'
 import dgram from 'node:dgram'
 import dns from 'node:dns/promises'
+import { splitHostPort } from '../../public/js/core/address.js'
 
 // ---------------- VarInt / 缓冲区工具 ----------------
 function writeVarInt(value) {
@@ -42,27 +43,8 @@ function readString(buf, offset) {
 }
 
 export function parseAddress(input, fallbackPort) {
-  let host = String(input || '').trim()
-  let port = fallbackPort
-  // 支持 [ipv6]:port
-  const v6 = host.match(/^\[(.+)\]:(\d+)$/)
-  if (v6) {
-    host = v6[1]
-    port = Number(v6[2])
-  } else if (host.includes(':') && host.lastIndexOf(':') > host.indexOf(':')) {
-    // ipv6 裸地址
-    port = fallbackPort
-  } else {
-    const idx = host.lastIndexOf(':')
-    if (idx > -1) {
-      const maybePort = Number(host.slice(idx + 1))
-      if (Number.isInteger(maybePort) && maybePort > 0 && maybePort < 65536) {
-        port = maybePort
-        host = host.slice(0, idx)
-      }
-    }
-  }
-  return { host: host.replace(/^https?:\/\//, '').replace(/\/+$/, ''), port }
+  const { host, port } = splitHostPort(input)
+  return { host, port: port ?? fallbackPort }
 }
 
 async function resolveSrv(host, port) {
@@ -225,7 +207,7 @@ export function pingBedrock(opts) {
   return new Promise((resolve) => {
     let done = false
     let sentAt = process.hrtime.bigint()
-    const socket = dgram.createSocket('udp4')
+    const socket = dgram.createSocket(net.isIP(host) === 6 ? 'udp6' : 'udp4')
     const finish = (res) => {
       if (done) return
       done = true
@@ -281,48 +263,34 @@ export function pingBedrock(opts) {
 }
 
 // ---------------- 统一入口 ----------------
-export async function pingServer(input) {
+export async function pingServer(input, {
+  java = pingJava, bedrock = pingBedrock, srv = resolveSrv, lookup = resolveHost
+} = {}) {
   const settings = input.settings || {}
   const timeout = input.timeout ?? settings.timeout ?? 5000
-  const retries = input.retries ?? settings.retries ?? 0
-  const parsed = parseAddress(input.host, input.port || (input.type === 'bedrock' ? settings.bedrockPort || 19132 : settings.javaPort || 25565))
-  let target = { host: parsed.host, port: parsed.port }
-
-  if ((input.type === 'java' || input.type === 'auto') && settings.resolveSrv !== false && !net.isIP(parsed.host)) {
-    const srv = await resolveSrv(parsed.host, parsed.port)
-    target = { host: srv.host, port: srv.port }
-    var viaSrv = srv.viaSrv
+  const retries = Math.max(0, Math.min(5, Math.trunc(Number(input.retries ?? settings.retries)) || 0))
+  const portInput = Number(input.port) || null
+  if (portInput !== null && (!Number.isInteger(portInput) || portInput < 1 || portInput > 65535)) {
+    throw new Error('端口需为 1–65535，留空则自动选择')
   }
+  const { host, port: explicitPort } = parseAddress(input.host, portInput)
 
-  const ip = await resolveHost(target.host)
-  const base = { host: parsed.host, port: parsed.port, resolvedHost: target.host, resolvedPort: target.port, ip, viaSrv: !!viaSrv }
-
-  async function attempt(type) {
-    if (type === 'bedrock') {
-      const r = await pingBedrock({ host: target.host, port: target.port, timeout })
-      return { ...base, ...r, edition: 'bedrock' }
+  async function probe(edition, protocol, attempts) {
+    const port = explicitPort ?? (edition === 'java' ? settings.javaPort || 25565 : settings.bedrockPort || 19132)
+    const useSrv = edition === 'java' && explicitPort === null && settings.resolveSrv !== false && !net.isIP(host)
+    const target = useSrv ? await srv(host, port) : { host, port, viaSrv: false }
+    const ip = await lookup(target.host)
+    let result
+    for (let attempt = 0; attempt <= attempts; attempt++) {
+      result = await protocol({ host: edition === 'bedrock' ? ip || target.host : target.host, port: target.port, timeout })
+      if (result.ok) break
     }
-    const r = await pingJava({ host: target.host, port: target.port, timeout })
-    return { ...base, ...r, edition: 'java' }
+    return { ...result, edition, host, port, resolvedHost: target.host, resolvedPort: target.port, ip, viaSrv: target.viaSrv }
   }
 
-  if (input.type === 'java' || input.type === 'bedrock') {
-    let last = null
-    for (let i = 0; i <= retries; i++) {
-      last = await attempt(input.type)
-      if (last.ok) return last
-    }
-    return last
-  }
-
-  // auto：先 Java，失败再基岩
-  for (let i = 0; i <= retries; i++) {
-    const r = await attempt('java')
-    if (r.ok) return r
-  }
-  const be = await attempt('bedrock')
-  if (be.ok) return be
-  // 都失败，返回 Java 的错误（信息更具体）
-  const ja = await attempt('java')
-  return ja
+  if (input.type === 'bedrock') return await probe('bedrock', bedrock, retries)
+  const result = await probe('java', java, retries)
+  if (input.type === 'java' || result.ok) return result
+  const fallback = await probe('bedrock', bedrock, 0)
+  return fallback.ok ? fallback : { ...result, attempts: [result, fallback] }
 }

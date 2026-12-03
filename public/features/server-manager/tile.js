@@ -51,7 +51,9 @@ function buildConsole(ctx, container, { expanded }) {
   let javaSerial = 0
   let pendingSource = ''
   let pendingFile = null
-  let polling = false
+  let polling = null
+  let sessionRevision = 0
+  let selectingSession = false
   let dead = false
   let disposed = false
   let timer = null
@@ -401,9 +403,9 @@ function buildConsole(ctx, container, { expanded }) {
 
   function renderStatus() {
     if (dead) return
-    const override = preparing ? '正在导入' : submitting ? '正在启动' : ''
+    const override = preparing ? '正在导入' : submitting ? '正在启动' : selectingSession ? '正在读取会话' : ''
     stateText.textContent = override || (sessionId ? (LABELS[currentStatus] || currentStatus || '准备中') : '未启动')
-    if (preparing || submitting) stateDot.className = 'dot loading'
+    if (preparing || submitting || selectingSession) stateDot.className = 'dot loading'
     else if (currentStatus === 'running') stateDot.className = 'dot ok'
     else if (currentStatus === 'starting' || currentStatus === 'stopping') stateDot.className = 'dot warn'
     else if (currentStatus === 'failed') stateDot.className = 'dot bad'
@@ -440,17 +442,17 @@ function buildConsole(ctx, container, { expanded }) {
 
   function controls() {
     const active = ACTIVE.includes(currentStatus)
-    const busy = preparing || submitting || active
+    const busy = preparing || submitting || selectingSession || active
     for (const el of [plan, mc, java, memory, minMemory, optimization, jvmArgs, serverArgs, port, host, players, online, eula,
       pickPackage, pickFolder, pickCore, pickJava, autoJava, javaDownload, pickDestination]) {
       el.disabled = busy
     }
     beginImport.disabled = busy || (!pendingSource && !pendingFile)
     btnStart.disabled = busy || !inspection || !plan.value
-    btnStop.disabled = !active || currentStatus === 'stopping'
-    btnForce.disabled = !active
+    btnStop.disabled = selectingSession || !active || currentStatus === 'stopping'
+    btnForce.disabled = selectingSession || !active
     // 启动中允许输入：整合包可能在启动阶段等待世界类型编号。
-    command.disabled = !(currentStatus === 'starting' || currentStatus === 'running')
+    command.disabled = selectingSession || !(currentStatus === 'starting' || currentStatus === 'running')
     btnSend.disabled = command.disabled
     cancel.style.display = preparing ? '' : 'none'
     sessions.disabled = preparing || submitting
@@ -531,11 +533,13 @@ function buildConsole(ctx, container, { expanded }) {
       prepId = job.id
       if (cancelling) await api.post(`/api/server-manager/prepare/${prepId}/cancel`)
       for (;;) {
-        const current = await api.get(`/api/server-manager/prepare/${prepId}`)
+        const current = await api.get(`/api/server-manager/prepare/${prepId}`, { allowErrorField: true })
         if (dead || !container.isConnected) return
+        if (current?.id !== prepId) throw new Error(current?.error || '无法读取导入任务')
         setProgress(current.progress)
         setImportStatus(current.detail + (current.progress == null ? '' : `（${Math.floor(current.progress)}%）`))
         if (current.status === 'done') {
+          sessionRevision++
           sessionId = ''
           retained.sessionId = ''
           currentStatus = ''
@@ -729,6 +733,7 @@ function buildConsole(ctx, container, { expanded }) {
         acceptEula: eula.checked
       })
       if (dead) return
+      sessionRevision++
       sessionId = result.id
       retained.sessionId = sessionId
       after = 0
@@ -752,20 +757,27 @@ function buildConsole(ctx, container, { expanded }) {
   }
 
   async function stopSession(force) {
-    if (!sessionId) return
+    const id = sessionId
+    const revision = sessionRevision
+    if (!id || selectingSession) return
     if (force && !(await confirmDialog('强制停止可能丢失尚未保存的世界数据。确定强制停止这个服务端？', { danger: true }))) return
+    if (dead || revision !== sessionRevision) return
     try {
-      await api.post(`/api/server-manager/sessions/${sessionId}/stop`, force ? { force: true } : undefined)
-      await poll()
+      const result = await api.post(`/api/server-manager/sessions/${id}/stop`, force ? { force: true } : undefined)
+      if (!result?.ok) throw new Error('服务端未运行')
+      if (revision === sessionRevision) await poll()
     } catch (e) {
       toast(e.message, 'err')
     }
   }
 
   async function sendCommand() {
-    if (!sessionId) return
+    const id = sessionId
+    const revision = sessionRevision
+    if (!id || selectingSession) return
     try {
-      await api.post(`/api/server-manager/sessions/${sessionId}/command`, { command: command.value })
+      await api.post(`/api/server-manager/sessions/${id}/command`, { command: command.value })
+      if (revision !== sessionRevision) return
       command.value = ''
       await poll()
     } catch (e) {
@@ -797,14 +809,22 @@ function buildConsole(ctx, container, { expanded }) {
   }
 
   /* ---------------- 会话与轮询 ---------------- */
+  async function loadSession(id, from = 0) {
+    const result = await api.get(`/api/server-manager/sessions/${id}?after=${from}`, { allowErrorField: true })
+    if (result?.id !== id || !Object.hasOwn(LABELS, result.status)) throw new Error(result?.error || '无法读取服务端会话')
+    return result
+  }
+
   async function poll() {
     if (dead) return
     if (!container.isConnected) { dispose(); return }
-    if (!sessionId || polling) return
-    polling = true
+    const id = sessionId
+    const revision = sessionRevision
+    if (!id || selectingSession || polling === revision) return
+    polling = revision
     try {
-      const result = await api.get(`/api/server-manager/sessions/${sessionId}?after=${after}`)
-      if (dead) return
+      const result = await loadSession(id, after)
+      if (dead || revision !== sessionRevision) return
       currentStatus = result.status
       elapsedMs = Number(result.elapsed) || 0
       currentPort = result.port ?? null
@@ -824,9 +844,9 @@ function buildConsole(ctx, container, { expanded }) {
       }
       controls()
     } catch (e) {
-      if (!dead) setActivity('日志读取失败：' + e.message, 'bad')
+      if (!dead && revision === sessionRevision) setActivity('日志读取失败：' + e.message, 'bad')
     } finally {
-      polling = false
+      if (polling === revision) polling = null
     }
   }
 
@@ -847,26 +867,41 @@ function buildConsole(ctx, container, { expanded }) {
 
   async function selectSession() {
     if (!sessions.value || dead) return
-    sessionId = sessions.value
+    const id = sessions.value
+    const revision = ++sessionRevision
+    selectingSession = true
+    sessionId = id
     retained.sessionId = sessionId
     after = 0
+    currentStatus = ''
+    currentPort = null
+    elapsedMs = 0
     log.clear()
     logText = ''
     setInputHint('')
     setError('')
     setActivity('')
+    controls()
+    renderStatus()
     try {
-      const current = await api.get(`/api/server-manager/sessions/${sessionId}`)
-      if (dead) return
+      const current = await loadSession(id)
+      if (dead || revision !== sessionRevision) return
+      currentStatus = current.status
       corePath = current.settings?.corePath || ''
       retained.corePath = corePath
       const value = await api.post('/api/server-manager/inspect', { source: current.root, corePath })
-      if (dead) return
+      if (dead || revision !== sessionRevision) return
       showInspection({ ...value, settings: current.settings })
       importPanel.open = false
-      await poll()
     } catch (e) {
-      if (!dead) toast(e.message, 'err')
+      if (!dead && revision === sessionRevision) toast(e.message, 'err')
+    } finally {
+      if (!dead && revision === sessionRevision) {
+        selectingSession = false
+        controls()
+        renderStatus()
+        await poll()
+      }
     }
   }
 

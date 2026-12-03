@@ -17,6 +17,7 @@ import { readZipIndex, packDirectory } from '../pack-converter.js'
 import { readJarEntries } from '../zip.js'
 import { launcherRoot, findInstance, instancePaths } from './state.js'
 import { safeName } from './launch-plan.js'
+import { WORLD_LOCK_FILE, withIdleWorlds } from './world-backups.js'
 
 const MODRINTH_VERSION_FILES = 'https://api.modrinth.com/v2/version_files'
 const MODRINTH_BATCH = 100
@@ -278,6 +279,11 @@ export function startPackExport(instanceId, options = {}) {
       outputDir,
       format,
       includeSaves: options.includeSaves === true,
+      withIdleSaves: copy => withIdleWorlds(inst, async check => {
+        const count = await copy()
+        await check()
+        return count
+      }),
       includeScreenshots: options.includeScreenshots === true,
       stagingRoot,
       jobId: job.id,
@@ -311,7 +317,7 @@ export function startPackExport(instanceId, options = {}) {
  * @param {{
  *   name?:string, mc:string, loader?:string, loaderVersion?:string,
  *   gameDir:string, outputDir?:string, format?:string,
- *   includeSaves?:boolean, includeScreenshots?:boolean,
+ *   includeSaves?:boolean, includeScreenshots?:boolean, withIdleSaves?:Function,
  *   stagingRoot?:string, jobId?:string,
  *   onProgress?:Function, signal?:AbortSignal, log?:Function,
  *   modrinthFetcher?:Function, now?:number|Date|Function
@@ -441,7 +447,8 @@ export async function exportInstanceToPack(options = {}) {
       copyTasks.push({
         label: 'saves',
         run: async (ctx) => {
-          overrideCount += await copyTree(path.join(gameDir, 'saves'), path.join(overridesDir, 'saves'), ctx, 'saves')
+          const copy = () => copyTree(path.join(gameDir, 'saves'), path.join(overridesDir, 'saves'), ctx, 'saves')
+          overrideCount += await (options.withIdleSaves ? options.withIdleSaves(copy) : copy())
         }
       })
     }
@@ -854,6 +861,7 @@ async function copyFileTo(source, target, ctx, rel) {
 
 async function copyTree(source, target, ctx, rel = '') {
   ctx.signal?.throwIfAborted()
+  if ((rel.startsWith('saves/') && path.basename(source) === WORLD_LOCK_FILE) || rel.startsWith('saves/.restore-')) return 0
   let stat
   try {
     stat = await fsp.lstat(source)

@@ -229,12 +229,14 @@ try {
 } catch { Write-Host $_.Exception.Message -ForegroundColor Red; exit 1 }
 `
 
-export async function writeLaunchFiles(root, runtime, args, { memory = '4G', minMemory = '1G', javaPath = '' } = {}) {
+export function launchFileContents(runtime, args, { memory = '4G', minMemory = '1G', javaPath = '' } = {}) {
   const mem = validateMemory(memory, minMemory)
   const javaMajor = requiredJava(runtime)
-  await fs.writeFile(path.join(root, 'server-launch.json'), JSON.stringify({ javaPath, javaMajor, ...mem, args }, null, 2))
-  await fs.writeFile(path.join(root, 'start.ps1'), '\uFEFF' + windowsLauncher.replace(/\r?\n/g, '\r\n'))
-  await fs.writeFile(path.join(root, 'start.bat'), '@echo off\r\nsetlocal\r\ncd /d "%~dp0"\r\ntitle Minecraft Server\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1"\r\npause\r\n')
+  const files = {
+    'server-launch.json': JSON.stringify({ javaPath, javaMajor, ...mem, args }, null, 2),
+    'start.ps1': '\uFEFF' + windowsLauncher.replace(/\r?\n/g, '\r\n'),
+    'start.bat': '@echo off\r\nsetlocal\r\ncd /d "%~dp0"\r\ntitle Minecraft Server\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1"\r\npause\r\n'
+  }
   const quote = value => "'" + String(value).replace(/'/g, "'\\''") + "'"
   // A Windows path is deliberately not used on Unix; portable packs can use JAVA_HOME or MC_SERVER_JAVA.
   const preferred = process.platform === 'win32' ? '' : javaPath
@@ -254,8 +256,14 @@ fi
 # Adjust the memory limits here for Unix; Windows uses server-launch.json.
 exec "$JAVA_EXE" -Xms${mem.minMemory} -Xmx${mem.memory} ${args.map(quote).join(' ')}
 `
-  await fs.writeFile(path.join(root, 'start.sh'), sh)
+  files['start.sh'] = sh
+  files['启动说明.txt'] = `Minecraft ${runtime.mc} / ${runtime.loader} ${runtime.loaderVersion || ''}\n需要 64 位 Java ${javaMajor}。Windows 运行 start.bat；Linux/macOS 运行 start.sh。\n初始内存 ${mem.minMemory}，最大内存 ${mem.memory}。Windows 可编辑 server-launch.json 调整 javaPath / memory / minMemory；Unix 可编辑 start.sh 或设置 MC_SERVER_JAVA。\n移动服务端后，Windows 会重新查找兼容 Java；不会直接使用不兼容的系统默认 Java。若包含 runtime 文件夹，则已携带制作电脑对应系统的 Java；Windows Java 不能在 Linux/macOS 使用。\n首次启动请阅读 Minecraft EULA，并自行确认是否接受。\n复杂整合包仍可能需要作者的服务端专用配置、依赖及模组调整。\n`
+  return { files, javaMajor, javaPath, ...mem }
+}
+
+export async function writeLaunchFiles(root, runtime, args, options) {
+  const { files, ...launch } = launchFileContents(runtime, args, options)
+  for (const [name, contents] of Object.entries(files)) await fs.writeFile(path.join(root, name), contents)
   await fs.chmod(path.join(root, 'start.sh'), 0o755).catch(() => {})
-  await fs.writeFile(path.join(root, '启动说明.txt'), `Minecraft ${runtime.mc} / ${runtime.loader} ${runtime.loaderVersion || ''}\n需要 64 位 Java ${javaMajor}。Windows 运行 start.bat；Linux/macOS 运行 start.sh。\n初始内存 ${mem.minMemory}，最大内存 ${mem.memory}。Windows 可编辑 server-launch.json 调整 javaPath / memory / minMemory；Unix 可编辑 start.sh 或设置 MC_SERVER_JAVA。\n移动服务端后，Windows 会重新查找兼容 Java；不会直接使用不兼容的系统默认 Java。若包含 runtime 文件夹，则已携带制作电脑对应系统的 Java；Windows Java 不能在 Linux/macOS 使用。\n首次启动请阅读 Minecraft EULA，并自行确认是否接受。\n复杂整合包仍可能需要作者的服务端专用配置、依赖及模组调整。\n`)
-  return { javaMajor, javaPath, ...mem }
+  return launch
 }

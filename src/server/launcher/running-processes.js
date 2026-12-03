@@ -41,11 +41,12 @@ function decodeOutput(buffer) {
   return data.toString('utf8').replace(/^\uFEFF/, '')
 }
 
-function runFile(file, args, { timeout = POWERSHELL_TIMEOUT_MS } = {}) {
+function runFile(file, args, { timeout = POWERSHELL_TIMEOUT_MS, env } = {}) {
   return new Promise((resolve, reject) => {
     execFile(file, args, {
       windowsHide: true,
       timeout,
+      env,
       maxBuffer: MAX_BUFFER,
       encoding: 'buffer'
     }, (error, stdout) => {
@@ -105,6 +106,13 @@ export function gameDirKey(value) {
   resolved = resolved.replace(/[\\/]+$/, '')
   if (/^[a-zA-Z]:$/.test(resolved)) resolved += '\\'
   return process.platform === 'win32' || windowsPath ? resolved.toLowerCase() : resolved
+}
+
+export function sameGameProcess(expected, actual) {
+  return !!expected && !!actual && Number.isInteger(expected.pid) && expected.pid > 0
+    && expected.pid === actual.pid && expected.startedAt > 0
+    && expected.startedAt === actual.startedAt && !!gameDirKey(expected.gameDir)
+    && gameDirKey(expected.gameDir) === gameDirKey(actual.gameDir)
 }
 
 function parseStartedAt(value) {
@@ -211,31 +219,32 @@ function processFromPid(pid, psLine) {
 
 async function scanUnixProcesses() {
   let text = ''
-  let hasElapsed = false
+  let hasStartedAt = false
   try {
-    text = await runFile('ps', ['-axo', 'pid=,ppid=,etimes=,command='], { timeout: 5000 })
-    hasElapsed = true
+    text = await runFile('ps', ['-axo', 'pid=,ppid=,lstart=,command='], {
+      timeout: 5000,
+      env: { ...process.env, LC_ALL: 'C' }
+    })
+    hasStartedAt = true
   } catch {
     text = await runFile('ps', ['-axo', 'pid=,ppid=,command='], { timeout: 5000 })
   }
-  const now = Date.now()
   const out = []
   for (const line of text.split(/\r?\n/)) {
     if (!line.trim()) continue
-    const match = hasElapsed
-      ? /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.+)$/.exec(line)
+    const match = hasStartedAt
+      ? /^\s*(\d+)\s+(\d+)\s+([a-z]{3}\s+[a-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/i.exec(line)
       : /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line)
     if (!match) continue
     const pid = Number(match[1])
     const ppid = Number(match[2])
-    const elapsed = hasElapsed ? Number(match[3]) : 0
-    const commandLine = hasElapsed ? match[4] : match[3]
+    const commandLine = hasStartedAt ? match[4] : match[3]
     if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue
     if (!isMinecraftJavaProcess(commandLine)) continue
     const item = processFromPid(pid, commandLine)
     if (!item.gameDir) continue
     item.ppid = ppid
-    item.startedAt = hasElapsed && elapsed > 0 ? now - elapsed * 1000 : 0
+    item.startedAt = hasStartedAt ? Date.parse(match[3]) || 0 : 0
     out.push(item)
   }
   return out

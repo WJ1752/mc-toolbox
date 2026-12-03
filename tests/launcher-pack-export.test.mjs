@@ -65,6 +65,7 @@ async function createGameDir(root, { modsAsFile = false, withMods = true } = {})
     'crash-reports/crash.txt': 'crash\n',
     'cache/cache.bin': 'cache',
     'saves/world/level.dat': 'level',
+    'saves/world/session.lock': 'lock',
     'screenshots/shot.png': 'png',
     'launcher_accounts.json': '{"accessToken":"secret"}\n',
     'usercache.json': '[]'
@@ -341,6 +342,7 @@ test('默认排除存档/日志/令牌，勾选后才包含 saves / screenshots'
     })
     const savesNames = zipNames(await readZipIndex(withSaves.file))
     assert.ok(savesNames.has('overrides/saves/world/level.dat'))
+    assert.ok(!savesNames.has('overrides/saves/world/session.lock'))
     assert.ok(!savesNames.has('overrides/screenshots/shot.png'))
     assert.equal(withSaves.overrides, 12)
 

@@ -51,6 +51,7 @@ class _Job:
         self.started = time.time()
         self.finished: float | None = None
         self.summary: dict = {}
+        self.cancel_requested = threading.Event()
         # ---- v0.3.8：实时译文流与预计用时 ----
         self.stage = ""                    # 当前阶段：scan/collect/translate/export
         self.done_units = 0                # 当前阶段已完成单位数（条/文件）
@@ -103,15 +104,18 @@ class _GuiState:
     def __init__(self):
         self._lock = threading.Lock()
         self._job: _Job | None = None
-        self.cancel_requested = False    # "停止"按钮 → 管线 cancel_check 探针
 
-    def request_cancel(self) -> tuple[bool, str]:
+    def request_cancel(self, job_id: str | None = None) -> tuple[bool, str]:
         """请求停止当前任务。返回 (是否受理, 提示)。"""
         with self._lock:
-            running = self._job is not None and self._job.status == "running"
-        if not running:
-            return False, "当前没有正在运行的任务"
-        self.cancel_requested = True
+            job = self._job
+            if job is None or job.status != "running" or (job_id and job.id != job_id):
+                return False, "该任务已结束或已切换"
+            if job.kind not in ("scan", "translate"):
+                return False, "该任务无法停止"
+            job.cancel_requested.set()
+        if job.kind == "scan":
+            return True, "正在停止扫描"
         return True, ("停止请求已发出：等待当前批次完成（几秒内），"
                       "已翻译的部分会照常导出；重新开始可自动续翻")
 
@@ -119,7 +123,6 @@ class _GuiState:
         with self._lock:
             if self._job is not None and self._job.status == "running":
                 return False, "已有任务在运行，请等待完成或稍后再试", None
-            self.cancel_requested = False    # 新任务开始前清除上次的停止请求
             job = _Job(kind, label)
             self._job = job
 
@@ -132,7 +135,12 @@ class _GuiState:
                 job.summary = summary
                 job.status = "done"
                 job.progress = 100.0
-                job.message = f"{label} 完成"
+                if summary.get("cancelled"):
+                    job.message = f"{label} 已停止"
+                elif summary.get("failed_entries"):
+                    job.message = f"{label} 已结束，{summary['failed_entries']} 条待补翻"
+                else:
+                    job.message = f"{label} 完成"
             except Exception as exc:  # noqa: BLE001 - 任务失败信息要完整回传前端
                 job.status = "error"
                 job.summary = {"error": f"{type(exc).__name__}: {exc}"}

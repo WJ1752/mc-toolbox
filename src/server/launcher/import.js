@@ -11,6 +11,12 @@ import os from 'node:os'
 import { createInstance, getState, launcherRoot } from './state.js'
 import { inferRuntime, isMinecraftVersion, readVersionJson } from './version-detect.js'
 
+const GAME_CONTENT = ['mods', 'saves', 'config', 'resourcepacks', 'shaderpacks', 'options.txt', 'servers.dat']
+
+function hasGameContent(dir) {
+  return GAME_CONTENT.some(name => fs.existsSync(path.join(dir, name)))
+}
+
 function appData() {
   return process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming')
 }
@@ -76,10 +82,9 @@ export async function scanRoot(root, { importedKeys = new Set() } = {}) {
     const json = await readVersionJson(versionsDir, versionId)
     if (!json) continue
     const runtime = await inferRuntime(json, { versionsDir, versionId })
-    // HMCL / PCL 的版本隔离：versions/<id> 下出现 mods / saves。
-    const isolated = fs.existsSync(path.join(versionDir, 'mods'))
-      || fs.existsSync(path.join(versionDir, 'saves'))
+    const isolated = hasGameContent(versionDir)
     const gameDir = isolated ? versionDir : rootPath
+    const gameDirOptions = isolated && hasGameContent(rootPath) ? [versionDir, rootPath] : []
     const key = `${rootPath.toLowerCase()}|${versionId.toLowerCase()}`
     let lastModified = 0
     try {
@@ -99,6 +104,7 @@ export async function scanRoot(root, { importedKeys = new Set() } = {}) {
       clientJarVersion: runtime.clientJarVersion,
       versionJson,
       gameDir,
+      gameDirOptions,
       isolated,
       hasJar: hasClientJar(versionsDir, versionDir, versionId, runtime.clientJarVersion),
       imported: importedKeys.has(key),
@@ -143,7 +149,7 @@ function importError(message, code) {
  * 把扫描项整理成 createInstance 的输入（纯函数，便于测试，不写状态）。
  * 自动识别失败且用户没有指定时必须报错，绝不用版本文件夹名冒充 MC 版本。
  */
-export function buildImportedInstance(item, { name = '', group = '', mc = '' } = {}) {
+export function buildImportedInstance(item, { name = '', group = '', mc = '', gameDir = '' } = {}) {
   const requestedMc = String(mc ?? '').trim()
   if (requestedMc && !isMinecraftVersion(requestedMc)) {
     throw importError(`MC 版本格式不正确：${requestedMc}（示例：1.21.8）`, 'INVALID_MC_VERSION')
@@ -154,6 +160,14 @@ export function buildImportedInstance(item, { name = '', group = '', mc = '' } =
     throw importError('无法自动识别该版本的 Minecraft 版本，请手动指定，例如 1.21.8', 'MC_VERSION_REQUIRED')
   }
   const mcSource = requestedMc ? 'manual' : (item.mcSource || 'unknown')
+  let selectedGameDir = item.gameDir
+  if (gameDir) {
+    if (typeof gameDir !== 'string' || !path.isAbsolute(gameDir)) throw importError('请选择有效的游戏目录', 'INVALID_GAME_DIR')
+    const candidate = path.resolve(gameDir)
+    const choices = [item.root, item.versionJson && path.dirname(item.versionJson)]
+    selectedGameDir = choices.find(dir => dir && path.relative(dir, candidate) === '')
+    if (!selectedGameDir) throw importError('游戏目录须使用共享目录或该版本目录', 'INVALID_GAME_DIR')
+  }
   return {
     name: name || `${item.name}${item.source ? ' · ' + item.source : ''}`,
     group,
@@ -164,7 +178,7 @@ export function buildImportedInstance(item, { name = '', group = '', mc = '' } =
     versionId: item.versionId,
     jarVersion: item.clientJarVersion || finalMc,
     baseDir: item.root,
-    gameDir: item.gameDir,
+    gameDir: selectedGameDir,
     installedAt: Date.now(),
     external: true
   }
@@ -173,9 +187,9 @@ export function buildImportedInstance(item, { name = '', group = '', mc = '' } =
 /**
  * 导入一个已存在的版本。自动识别不到真实 MC 版本时必须让用户手动指定，
  * 绝不拿版本文件夹名（尤其是 PCL2 的实例名）冒充 MC 版本。
- * @param {{dir?: string, versionId?: string, name?: string, group?: string, mc?: string, create?: Function}} options
+ * @param {{dir?: string, versionId?: string, name?: string, group?: string, mc?: string, gameDir?: string, create?: Function}} options
  */
-export async function importExisting({ dir = '', versionId = '', name = '', group = '', mc = '', create = createInstance } = {}) {
+export async function importExisting({ dir = '', versionId = '', name = '', group = '', mc = '', gameDir = '', create = createInstance } = {}) {
   const requestedMc = String(mc ?? '').trim()
   if (requestedMc && !isMinecraftVersion(requestedMc)) {
     throw importError(`MC 版本格式不正确：${requestedMc}（示例：1.21.8）`, 'INVALID_MC_VERSION')
@@ -202,7 +216,7 @@ export async function importExisting({ dir = '', versionId = '', name = '', grou
   }
   if (item.imported) throw new Error('该版本已经导入过了')
 
-  const payload = buildImportedInstance(item, { name, group, mc: requestedMc })
+  const payload = buildImportedInstance(item, { name, group, mc: requestedMc, gameDir })
   const inst = create(payload)
   return { instance: inst, source: item.source, mcSource: payload.mcSource }
 }
