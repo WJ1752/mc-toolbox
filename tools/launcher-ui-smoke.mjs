@@ -81,6 +81,14 @@ async function main() {
   await sleep(600)
   await evaluate(`document.querySelector('.modal-head .btn-icon')?.click()`)
   check('默认页为启动器', await evaluate(`document.body.dataset.page === 'launcher'`))
+  const navItems = await evaluate(`[...document.querySelectorAll('#launcherPage .lp-side-nav .lp-navbtn')]
+    .filter(button => button.getClientRects().length > 0).map(button => button.dataset.nav)`)
+  const navReady = ['friends', 'downloads', 'java', 'import', 'workspace', 'settings'].every(id => navItems.includes(id))
+  check('首屏侧栏导航可见', navReady, navItems.join(', ') || '没有导航按钮')
+  if (!navReady) {
+    ws.close()
+    throw new Error('启动器侧栏缺少导航入口')
+  }
   const hero = await evaluate(`(() => { const el = document.querySelector('#launcherPage .lp-hero, #launcherPage .lp-welcome'); return el ? el.innerText.slice(0, 200) : '' })()`)
   check('实例/欢迎区内容非空', hero.length > 0, hero.replace(/\s+/g, ' ').slice(0, 80))
   const sheets = await evaluate(`[...document.styleSheets].map(s => s.href || '').filter(Boolean)`)
@@ -130,6 +138,10 @@ async function main() {
     await sleep(300)
   }
   check('启动器导航不再出现“返回工作台”', await evaluate(`!document.querySelector('.lp-navbtn[data-nav="workspace"]')?.innerText.includes('返回')`))
+
+  await evaluate(`document.querySelector('.lp-navbtn[data-nav="friends"]').click()`)
+  check('好友页可打开', await waitFor(`!!document.querySelector('.lp-view-friends .lp-friends-setup, .lp-view-friends .lp-friends-list')`))
+  await evaluate(`document.querySelector('.lp-view-friends .lp-back').click()`)
 
   // 下载中心（独立视图，验证任务列表与社区下载模块可加载）
   await evaluate(`document.querySelector('.lp-navbtn[data-nav="downloads"]')?.click()`)

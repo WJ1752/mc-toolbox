@@ -544,7 +544,8 @@ export async function initLauncherPage(pageHelpers = {}) {
   } catch (e) {
     state.error = e.message
     state.loading = false
-    renderSidebar()
+    renderAccountCard()
+    renderInstanceList()
   }
   renderMain()
   state.ready = true
@@ -580,7 +581,6 @@ function openSetup() {
       toast('游戏目录已就绪：' + (next?.root || state.settings?.root || ''), 'ok')
       try {
         await loadBootstrap({ silent: true })
-        renderSidebar()
         renderMain()
       } catch (e) {
         toast('刷新启动器失败：' + e.message, 'warn')
@@ -628,6 +628,7 @@ function buildSkeleton() {
 
   navWrapEl = h('nav', { class: 'lp-side-nav', 'aria-label': '启动器导航' })
   sideEl.append(head, accountWrapEl, search, instanceListEl, navWrapEl)
+  buildNav()
 }
 
 function navButton(id, label, iconName, onClick) {
@@ -638,7 +639,6 @@ function navButton(id, label, iconName, onClick) {
 }
 
 function buildNav() {
-  clear(navWrapEl)
   const friendsBtn = navButton('friends', '好友', 'user', () => showView('friends'))
   friendsBtn.badgeEl = h('span', { class: 'lp-nav-badge', hidden: true })
   friendsBtn.fileEl = h('span', { class: 'lp-nav-file', hidden: true, title: '有文件等待接收' })
@@ -834,12 +834,6 @@ async function loadDetail(id, { render = true } = {}) {
 /* ------------------------------------------------------------------ */
 /* sidebar                                                           */
 /* ------------------------------------------------------------------ */
-
-function renderSidebar() {
-  renderAccountCard()
-  renderInstanceList()
-  buildNav()
-}
 
 function renderAccountCard() {
   if (!accountWrapEl) return

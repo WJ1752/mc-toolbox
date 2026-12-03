@@ -34,7 +34,7 @@ export const SHELL_INTEGRITY = {
     "js/launcher/content.js": "285a1bdd56b8f4cd2bf33dfaf9d117c21441748cb15a3d8071405e722bce3bc0",
     "js/launcher/downloads.js": "a9c311ece072aab77574eb831f2b959bf03c1e79303b2a8b5fdb2a1ae03995c0",
     "js/launcher/friends.js": "60ee276908aceacc26e2ff320e26a42d581aa7c236f345f0ab919bb0c2c7a7c5",
-    "js/launcher/index.js": "bc69e968d1d8c145065e8ca4c820ed5d7c36ef7d2c149083a8a48939020919dc",
+    "js/launcher/index.js": "c288fb76c9ac3539ea99b2fa9eb1669db0f25102f5a7b4cb009e900ae96b394e",
     "js/launcher/install.js": "9ea80950fef7160c30132c8916615950e16ee20fabec5b254d2f539ad02c1d65",
     "js/launcher/java.js": "e2ae9b88f5e3c29f979712ffba1a10fc0edba634b6d5b55aaa7b47aae6425423",
     "js/launcher/jvm.js": "5814a40f95a9682b329519e242753f16d95cfb0bf7855d88c807a23baed9b7b2",
