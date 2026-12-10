@@ -193,9 +193,10 @@ export function libraryArtifacts(lib, { os = normalizeOs(), features = {} } = {}
   if (!rulesAllow(lib.rules, { os, features })) return []
   const out = []
 
+  // A classifiers-only download list has no unclassified classpath JAR.
   const base = normalizeDownload(lib.downloads?.artifact, lib.name)
   if (base) out.push(base)
-  else {
+  else if (!lib.downloads?.classifiers) {
     const fromName = artifactFromName(lib, lib.name, { urlBase: lib.url || DEFAULT_LIBRARY_BASE })
     if (fromName) out.push(fromName)
   }

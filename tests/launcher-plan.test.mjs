@@ -89,6 +89,24 @@ test('maven coordinates and rules produce the right paths/artifacts', () => {
   assert.equal(libs.natives[0].path, 'legacy/native/1/native-1-natives-windows-64.jar')
 })
 
+test('RLCraft 1.12.2 resolves jinput-platform as a native-only library', () => {
+  const prefix = 'net/java/jinput/jinput-platform/2.0.5/jinput-platform-2.0.5'
+  const windowsJar = prefix + '-natives-windows.jar'
+  const library = {
+    name: 'net.java.jinput:jinput-platform:2.0.5',
+    natives: { linux: 'natives-linux', windows: 'natives-windows' },
+    downloads: {
+      classifiers: {
+        'natives-linux': { path: prefix + '-natives-linux.jar' },
+        'natives-windows': { path: windowsJar }
+      }
+    }
+  }
+  const { classpath, natives } = collectLibraries({ libraries: [library] }, { os: win })
+  assert.deepEqual(classpath, [])
+  assert.deepEqual(natives.map((item) => item.path), [windowsJar])
+})
+
 test('argument flattening, quoting and substitution', () => {
   const entries = [
     '-Dkeep=1',
