@@ -1,2 +1,2 @@
 // 由 build.mjs 自动生成：public/ 内容指纹（请勿手改；dev 模式不参与资源解压）
-export const ASSET_VERSION = "pub-6febbc69f1bc602f"
+export const ASSET_VERSION = "pub-4db2cc3f137fea35"

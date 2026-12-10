@@ -116,7 +116,7 @@ async function unpackZipEntry(fh, directoryOffset, entry, target, signal) {
   const partial = path.join(parent, '.mtb-unpack-' + crypto.randomUUID())
   try {
     const inflate = method === 8 ? [zlib.createInflateRaw()] : []
-    await pipeline(readZipChunks(fh, start, entry), ...inflate, verify, fs.createWriteStream(partial, { flags: 'wx' }), { signal })
+    await pipeline(readZipChunks(fh, start, entry), ...inflate, verify, fs.createWriteStream(partial, { flags: 'wx' }), { signal: signal ?? undefined })
     signal?.throwIfAborted()
     await fsp.rename(partial, target)
   } catch (error) {

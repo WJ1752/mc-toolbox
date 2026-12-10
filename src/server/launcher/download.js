@@ -106,7 +106,7 @@ function finishDigests(hashes) {
 
 async function fileDigests(file, algorithms, signal) {
   const hashes = createDigests(algorithms)
-  for await (const chunk of fs.createReadStream(file, { signal })) {
+  for await (const chunk of fs.createReadStream(file, { signal: signal ?? undefined })) {
     for (const [, hash] of hashes) hash.update(chunk)
   }
   return finishDigests(hashes)

@@ -32,7 +32,7 @@ export async function detectPackRuntime(root, { signal } = {}) {
         const name = path.relative(root, file)
         if (/^(forge|cleanroom)-.*\.jar$/i.test(ent.name)) records.push({ name, text: '' })
         if (/\.(json|bat|cmd|sh)$/i.test(ent.name) && (await fs.stat(file)).size <= 2 * 1024 * 1024) {
-          records.push({ name, text: await fs.readFile(file, { encoding: 'utf8', signal }) })
+          records.push({ name, text: await fs.readFile(file, { encoding: 'utf8', signal: signal ?? undefined }) })
         }
       }
     }

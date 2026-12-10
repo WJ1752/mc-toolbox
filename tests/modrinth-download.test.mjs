@@ -29,7 +29,8 @@ test('Modrinth retries a corrupt mirror, replaces stale files and reports transf
       files: [{ path: 'mods/server.jar', hashes: { sha512: hash }, fileSize: jar.length, downloads: [base + '/bad', base + '/good'] }]
     }))
     const result = await convertPack({ source, outputDir: root, onProgress: p => progress.push(p) })
-    assert.deepEqual(requests, ['/bad', '/good'])
+    // The shared downloader retries the first URL twice before switching mirrors.
+    assert.deepEqual(requests, ['/bad', '/bad', '/bad', '/good'])
     assert.equal(result.indexedFiles.downloaded, 1)
     assert.equal(result.totalMods, 1)
     assert.ok(progress.some(p => p.detail.includes('已下载')))

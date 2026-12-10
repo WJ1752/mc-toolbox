@@ -101,7 +101,7 @@ test('stats 能区分“目录读不出来”与“ZIP 里没有清单”', asyn
     await readJarEntries(other.file, ['modrinth.index.json'], { stats: empty })
     assert.equal(empty.zip, true)
     assert.equal(empty.entries, 1)
-    await assert.rejects(readPackSummary(other.file), /缺少 modrinth\.index\.json 或 manifest\.json/)
+    await assert.rejects(readPackSummary(other.file), /缺少 modrinth\.index\.json、manifest\.json 或 mmc-pack\.json/)
   } finally {
     await fsp.rm(dir, { recursive: true, force: true })
     await fsp.rm(other.dir, { recursive: true, force: true })
